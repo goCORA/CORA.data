@@ -132,6 +132,15 @@ public interface IEmailService
         string folderFullName, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// How many messages of the folder are on the server but not downloaded here yet, as of this
+    /// session's last sync of that folder (0 when unknown or none). An IMAP sync downloads at most
+    /// 50 messages per run, newest first, so a new device starts with only the newest mail;
+    /// "Load more" uses this to fetch the older mail once everything stored here is shown.
+    /// POP3 syncs download everything, so this is always 0 for POP3.
+    /// </summary>
+    int GetServerOnlyCount(string folderFullName) => 0;
+
+    /// <summary>
     /// Connects to the server (POP3 via UIDL, IMAP via UID), diffs the server's message
     /// identifiers against the local cache, downloads full messages only for new (or
     /// not-yet-fully-cached) messages, and upserts them into the local store. Returns

@@ -783,6 +783,20 @@ public class MailKitEmailService : IEmailService
         public bool LastResult;
     }
 
+    // Per account+folder: messages on the server not downloaded yet after the last sync (see
+    // GetServerOnlyCount). In memory only: unknown (0) until the folder's first sync this session.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> _serverOnlyCounts =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public int GetServerOnlyCount(string folderFullName)
+    {
+        var account = CurrentAccount;
+        if (account is null || account.IsPop3)
+            return 0;
+        var folder = string.IsNullOrWhiteSpace(folderFullName) ? "INBOX" : folderFullName;
+        return _serverOnlyCounts.TryGetValue($"{AccountKey(account)}|{folder}", out var count) ? count : 0;
+    }
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, FolderSyncState> _folderSyncStates =
         new(StringComparer.OrdinalIgnoreCase);
 
@@ -970,6 +984,9 @@ public class MailKitEmailService : IEmailService
     /// (or not-yet-fully-cached) ones, and upserts them into the local store so the rest of
     /// the app can read, list, and delete IMAP mail entirely from the local db.
     /// </summary>
+    /// <summary>Messages still only on the server after a sync that needed <paramref name="needingFetch"/> and downloaded at most <paramref name="fetching"/> of them.</summary>
+    internal static int ServerOnlyAfterSync(int needingFetch, int fetching) => Math.Max(0, needingFetch - fetching);
+
     private async Task<bool> SyncImapFolderAsync(
         MailAccount account, string folderFullName, CancellationToken cancellationToken)
     {
@@ -1008,15 +1025,19 @@ public class MailKitEmailService : IEmailService
         // remainder stays "unknown"/"missing body" and is picked up by later sync calls
         // (e.g. the next pull-to-refresh or folder revisit), giving a fast, incremental fill.
         const int maxMessagesPerSync = 50;
-        var uidsToFetch = serverUids
+        var uidsNeedingFetch = serverUids
             .Where(u =>
             {
                 var uidl = u.Id.ToString();
                 return !knownUidls.Contains(uidl) || missingBodyUidls.Contains(uidl);
             })
+            .ToList();
+        var uidsToFetch = uidsNeedingFetch
             .OrderByDescending(u => u.Id)
             .Take(maxMessagesPerSync)
             .ToList();
+        // What stays on the server only after this run: "Load more" offers it (GetServerOnlyCount).
+        _serverOnlyCounts[$"{accountKey}|{imapFolderName}"] = ServerOnlyAfterSync(uidsNeedingFetch.Count, uidsToFetch.Count);
 
         var newSummaries = new List<StoredMailSummary>();
         if (uidsToFetch.Count > 0)
