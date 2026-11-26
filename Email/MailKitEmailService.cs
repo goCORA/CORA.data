@@ -372,11 +372,24 @@ public class MailKitEmailService : IEmailService
 
         if (account.IsPop3)
         {
-            using var pop3 = await ConnectPop3Async(account, cancellationToken).ConfigureAwait(false);
-            var count = await pop3.GetMessageCountAsync(cancellationToken).ConfigureAwait(false);
-            await pop3.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
-
             var accountKey = AccountKey(account);
+
+            // Only the Inbox's total comes from the server; every other POP3 folder is local. So a
+            // server that can't be reached (no connection, wrong or missing password on this device)
+            // no longer fails the whole list: the Inbox total then counts the messages kept here.
+            // It used to throw, and the menu showed no folders at all for the account (26 Nov, iPhone).
+            int? serverCount = null;
+            try
+            {
+                using var pop3 = await ConnectPop3Async(account, cancellationToken).ConfigureAwait(false);
+                serverCount = await pop3.GetMessageCountAsync(cancellationToken).ConfigureAwait(false);
+                await pop3.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Folders] POP3 {accountKey}: server not reached ({ex.GetType().Name}: {ex.Message}); listing the local folders");
+            }
+
             var junkSummaries = await _syncStore.GetCachedSummariesAsync(accountKey, "Junk", cancellationToken)
                 .ConfigureAwait(false);
             var sentSummaries = await _syncStore.GetCachedSummariesAsync(accountKey, SentFolderName, cancellationToken)
@@ -390,7 +403,7 @@ public class MailKitEmailService : IEmailService
             var cachedInbox = await _syncStore.GetCachedSummariesAsync(accountKey, "INBOX", cancellationToken).ConfigureAwait(false);
             var pop3Result = new List<MailFolderInfo>
             {
-                new() { FullName = "INBOX", Name = "Inbox", Total = count, Unread = cachedInbox.Count(s => !s.IsRead) },
+                new() { FullName = "INBOX", Name = "Inbox", Total = serverCount ?? cachedInbox.Count, Unread = cachedInbox.Count(s => !s.IsRead) },
                 new()
                 {
                     FullName = SentFolderName,
