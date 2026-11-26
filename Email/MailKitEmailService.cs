@@ -385,7 +385,9 @@ public class MailKitEmailService : IEmailService
                 serverCount = await pop3.GetMessageCountAsync(cancellationToken).ConfigureAwait(false);
                 await pop3.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is not OperationCanceledException)
+            // A connection timeout surfaces as a cancellation too (iPhone, 26 Nov): only a cancellation
+            // asked for by the caller is passed on.
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 System.Diagnostics.Debug.WriteLine($"[Folders] POP3 {accountKey}: server not reached ({ex.GetType().Name}: {ex.Message}); listing the local folders");
             }
