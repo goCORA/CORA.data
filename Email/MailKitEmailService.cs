@@ -2418,7 +2418,31 @@ public class MailKitEmailService : IEmailService
     }
 
     private MailAccount RequireAccount() =>
-        CurrentAccount ?? throw new InvalidOperationException("No account is signed in.");
+        _accountForThisCall.Value ?? CurrentAccount ?? throw new InvalidOperationException("No account is signed in.");
+
+    // See UseAccount: set only for the code that runs inside one using block (it flows with awaits).
+    private static readonly AsyncLocal<MailAccount?> _accountForThisCall = new();
+
+    public IDisposable UseAccount(MailAccount account)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        var previous = _accountForThisCall.Value;
+        _accountForThisCall.Value = account;
+        return new AccountScope(previous);
+    }
+
+    private sealed class AccountScope(MailAccount? previous) : IDisposable
+    {
+        private bool _disposed;
+
+        public void Dispose()
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _accountForThisCall.Value = previous;
+        }
+    }
 
     private static async Task<string?> FetchTextAsync(
         IMailFolder folder, UniqueId uid, BodyPart bodyPart, CancellationToken cancellationToken)

@@ -65,6 +65,16 @@ public interface IEmailService
     /// <summary>Deactivate the given account as the active account without removing its saved credentials.</summary>
     void DeactivateAccount(MailAccount account);
 
+    /// <summary>
+    /// Runs the mailbox actions awaited inside the returned scope (delete, move, junk, read state,
+    /// flags) on <paramref name="account"/> instead of <see cref="CurrentAccount"/>, without switching
+    /// accounts and without raising <see cref="CurrentAccountChanged"/>. Used by Undo: an action the
+    /// user can still undo runs a few seconds later, when they may have switched to another account.
+    /// The scope covers only the code that awaits inside it (async-local), so other work running at
+    /// the same time keeps using the current account. Dispose the scope when the action is done.
+    /// </summary>
+    IDisposable UseAccount(MailAccount account);
+
     Task<IReadOnlyList<MailFolderInfo>> GetFoldersAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
