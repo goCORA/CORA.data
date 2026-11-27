@@ -17,6 +17,13 @@ public sealed class StoredMailSummary
     public string Uidl { get; set; } = string.Empty;
     public uint Uid { get; set; }
     public string From { get; set; } = string.Empty;
+
+    /// <summary>
+    /// The To header, as captured at sync or send time (also in <see cref="StoredMailBody.To"/>). Empty for
+    /// messages cached before 2026-11-27; readers fall back to the stored body then.
+    /// </summary>
+    public string To { get; set; } = string.Empty;
+
     public string Subject { get; set; } = string.Empty;
     public DateTimeOffset Date { get; set; }
     public bool IsRead { get; set; }

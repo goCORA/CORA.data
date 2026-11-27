@@ -352,6 +352,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                     Uidl = summary.Uidl,
                     Uid = summary.Uid,
                     From = summary.From,
+                    To = Coalesce(summary.To, existing?.To),
                     Subject = summary.Subject,
                     Date = summary.Date,
                     IsRead = isRead,
@@ -396,6 +397,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                     Uidl = RepairUidlIfEmpty(s),
                     Uid = s.Uid,
                     From = s.From,
+                    To = s.To ?? string.Empty,
                     Subject = s.Subject,
                     Date = s.Date,
                     IsRead = s.IsRead,
@@ -1226,6 +1228,9 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         public string Uidl { get; set; } = string.Empty;
         public uint Uid { get; set; }
         public string From { get; set; } = string.Empty;
+
+        // The To header (2026-11-27). Absent from older documents: read as empty.
+        public string To { get; set; } = string.Empty;
         public string Subject { get; set; } = string.Empty;
         public DateTimeOffset Date { get; set; }
         public bool IsRead { get; set; }

@@ -168,6 +168,24 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task Summaries_KeepTheirTo_AndASummaryWithoutOneDoesNotBlankIt()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        var first = Mail("1", 1, "<one@x>");
+        first.To = "Ann <ann@x.com>, bob@x.com";
+        await mail.UpsertAsync("a@x.com", "Sent", [first, Mail("2", 2, "<two@x>")]);
+
+        var rows = await mail.GetCachedSummariesAsync("a@x.com", "Sent");
+        Assert.Equal("Ann <ann@x.com>, bob@x.com", rows.Single(r => r.Uidl == "1").To);
+        Assert.Equal(string.Empty, rows.Single(r => r.Uidl == "2").To);
+
+        // A later sync path that has no To leaves the stored one alone.
+        await mail.UpsertAsync("a@x.com", "Sent", [Mail("1", 1, "<one@x>")]);
+        rows = await mail.GetCachedSummariesAsync("a@x.com", "Sent");
+        Assert.Equal("Ann <ann@x.com>, bob@x.com", rows.Single(r => r.Uidl == "1").To);
+    }
+
+    [Fact]
     public async Task MailGoneFromTheServer_StaysInItsFolder_AndKeepsItsBody()
     {
         var mail = (await OpenAsync()).MailSync;

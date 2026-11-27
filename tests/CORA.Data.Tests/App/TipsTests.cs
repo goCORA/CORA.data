@@ -5,9 +5,9 @@ namespace CORA.Data.Tests.App;
 public class TipCatalogTests
 {
     [Fact]
-    public void Has_51_tips_with_unique_ids()
+    public void Has_53_tips_with_unique_ids()
     {
-        Assert.Equal(51, TipCatalog.All.Count);
+        Assert.Equal(53, TipCatalog.All.Count);
         Assert.Equal(TipCatalog.All.Count, TipCatalog.All.Select(t => t.Id).Distinct().Count());
     }
 

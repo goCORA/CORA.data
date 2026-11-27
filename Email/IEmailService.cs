@@ -47,6 +47,12 @@ public interface IEmailService
     void AddAccount(MailAccount account);
 
     /// <summary>
+    /// Same as <see cref="AddAccount(MailAccount)"/>, but puts the account at <paramref name="position"/>
+    /// in <see cref="Accounts"/> (clamped to the list). Used by Undo to put a removed account back where it was.
+    /// </summary>
+    void AddAccount(MailAccount account, int position);
+
+    /// <summary>
     /// OAuth accounts: renews the sign-in token if it has expired or is about to (one call to the
     /// provider's token service; no mail-server connection). Returns true when the account's
     /// tokens changed, so the caller can save them. Never switches or adds accounts.

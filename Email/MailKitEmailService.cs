@@ -194,6 +194,16 @@ public class MailKitEmailService : IEmailService
         AccountsChanged?.Invoke(this, EventArgs.Empty);
     }
 
+    public void AddAccount(MailAccount account, int position)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        if (_accounts.Any(a => string.Equals(a.EmailAddress, account.EmailAddress, StringComparison.OrdinalIgnoreCase)))
+            return; // already registered
+        _accounts.Insert(Math.Clamp(position, 0, _accounts.Count), account);
+        CurrentAccount ??= account;
+        AccountsChanged?.Invoke(this, EventArgs.Empty);
+    }
+
     public void SignOut()
     {
         if (CurrentAccount is null)
@@ -762,6 +772,11 @@ public class MailKitEmailService : IEmailService
                 var page = cached.Skip(skip).Take(take).ToList();
                 for (var i = 0; i < page.Count; i++)
                 {
+                    if (!string.IsNullOrEmpty(page[i].To))
+                    {
+                        list[i].To = page[i].To;   // stored with the summary since 2026-11-27
+                        continue;
+                    }
                     var body = await _syncStore.GetBodyAsync(accountKey, cacheFolder, page[i].Uidl, cancellationToken).ConfigureAwait(false);
                     list[i].To = body?.To ?? string.Empty;
                 }
@@ -949,6 +964,7 @@ public class MailKitEmailService : IEmailService
                 Uidl = uidl,
                 Uid = uid,
                 From = mime.From?.ToString() ?? string.Empty,
+                To = mime.To?.ToString() ?? string.Empty,
                 Subject = mime.Subject ?? string.Empty,
                 Date = mime.Date,
                 IsRead = false,
@@ -1113,6 +1129,7 @@ public class MailKitEmailService : IEmailService
                     Uidl = uidl,
                     Uid = uid,
                     From = mime.From?.ToString() ?? string.Empty,
+                    To = mime.To?.ToString() ?? string.Empty,
                     Subject = mime.Subject ?? string.Empty,
                     Date = mime.Date,
                     IsRead = isRead,
@@ -2386,6 +2403,7 @@ public class MailKitEmailService : IEmailService
                         Uidl = uidl,
                         Uid = uid,
                         From = fromDisplay,
+                        To = message.To,
                         Subject = message.Subject,
                         Date = now,
                         IsRead = true,
