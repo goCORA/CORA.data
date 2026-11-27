@@ -183,6 +183,17 @@ public class SyncStoresTests : IDisposable
         await mail.UpsertAsync("a@x.com", "Sent", [Mail("1", 1, "<one@x>")]);
         rows = await mail.GetCachedSummariesAsync("a@x.com", "Sent");
         Assert.Equal("Ann <ann@x.com>, bob@x.com", rows.Single(r => r.Uidl == "1").To);
+
+        // Filling in older rows: only the ones without a To change; unknown uidls are skipped.
+        await mail.FillMissingToAsync("a@x.com", "Sent", new Dictionary<string, string>
+        {
+            ["1"] = "someone@else.com",
+            ["2"] = "carl@x.com",
+            ["missing"] = "x@x.com",
+        });
+        rows = await mail.GetCachedSummariesAsync("a@x.com", "Sent");
+        Assert.Equal("Ann <ann@x.com>, bob@x.com", rows.Single(r => r.Uidl == "1").To);
+        Assert.Equal("carl@x.com", rows.Single(r => r.Uidl == "2").To);
     }
 
     [Fact]

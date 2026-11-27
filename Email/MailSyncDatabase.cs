@@ -246,6 +246,23 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             .Select(s => new MailMessageIdentity { FolderName = s.FolderName, Uid = s.Uid, MessageId = s.MessageId })
             .ToList(), cancellationToken);
 
+    public Task FillMissingToAsync(
+        string accountKey, string folderFullName, IReadOnlyDictionary<string, string> toByUidl,
+        CancellationToken cancellationToken = default) =>
+        Task.Run(() =>
+        {
+            foreach (var (uidl, to) in toByUidl)
+            {
+                if (string.IsNullOrWhiteSpace(to))
+                    continue;
+                var doc = _summaries.FindById(MakeKey(accountKey, folderFullName, uidl));
+                if (doc is null || !string.IsNullOrWhiteSpace(doc.To))
+                    continue;
+                doc.To = to;
+                _summaries.Update(doc);
+            }
+        }, cancellationToken);
+
     public Task MarkLocalOnlyAsync(
         string accountKey, string folderFullName, IEnumerable<string> uidls,
         CancellationToken cancellationToken = default) =>

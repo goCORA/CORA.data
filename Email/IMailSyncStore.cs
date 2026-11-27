@@ -165,6 +165,14 @@ public interface IMailSyncStore
     Task<List<StoredMailSummary>> GetCachedSummariesAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// Fills in <see cref="StoredMailSummary.To"/> for cached messages that don't have one yet
+    /// (uidl → To), e.g. from their stored bodies. A summary that already has a To is left alone.
+    /// </summary>
+    Task FillMissingToAsync(
+        string accountKey, string folderFullName, IReadOnlyDictionary<string, string> toByUidl,
+        CancellationToken cancellationToken = default);
+
     /// <summary>Marks cached messages as held only on this device, so server syncs leave them alone.</summary>
     Task MarkLocalOnlyAsync(
         string accountKey, string folderFullName, IEnumerable<string> uidls,
