@@ -1070,6 +1070,17 @@ public class MailKitEmailService : IEmailService
 
     private const int HeaderChunkSize = 100;
 
+    /// <summary>
+    /// A sync lists only this many new messages itself, so the list shows within a second or two
+    /// (Joe 2026-11-28, Android: 500 at once kept him waiting); the rest of its
+    /// <see cref="MaxHeadersPerSync"/> are listed by the background fill, before the full copies.
+    /// </summary>
+    internal const int FirstListing = 50;
+
+    // Per account+folder: messages a sync left for the background fill to list (newest first).
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, List<UniqueId>> _headersToList =
+        new(StringComparer.OrdinalIgnoreCase);
+
     private const MessageSummaryItems HeaderItems =
         MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope | MessageSummaryItems.Flags |
         MessageSummaryItems.BodyStructure | MessageSummaryItems.References | MessageSummaryItems.InternalDate;
@@ -1174,6 +1185,35 @@ public class MailKitEmailService : IEmailService
         {
             while (_accounts.Contains(account))
             {
+                // First the messages the sync left to list (headers only), then the full copies.
+                var key = $"{accountKey}|{folderName}";
+                if (_headersToList.TryRemove(key, out var toList) && toList.Count > 0)
+                {
+                    if (imap is null)
+                    {
+                        imap = await ConnectImapAsync(account, CancellationToken.None).ConfigureAwait(false);
+                        folder = await OpenFolderAsync(imap, folderName, FolderAccess.ReadOnly, CancellationToken.None)
+                            .ConfigureAwait(false);
+                    }
+                    var listed = 0;
+                    foreach (var chunk in toList.Chunk(HeaderChunkSize))
+                    {
+                        if (!_accounts.Contains(account))
+                            return;
+                        var items = await folder!.FetchAsync(chunk, HeaderItems, CancellationToken.None).ConfigureAwait(false);
+                        var batch = items
+                            .Where(item => item.Envelope is not null)
+                            .Select(item => SummaryFromHeaders(item, item.Flags ?? MessageFlags.None))
+                            .ToList();
+                        if (batch.Count > 0)
+                            await _syncStore.UpsertAsync(accountKey, folderName, batch).ConfigureAwait(false);
+                        listed += chunk.Length;
+                    }
+                    if (_serverOnlyCounts.TryGetValue(key, out var serverOnly))
+                        _serverOnlyCounts[key] = Math.Max(0, serverOnly - listed);
+                    OnFoldersChanged();
+                }
+
                 var summaries = await _syncStore.GetCachedSummariesAsync(accountKey, folderName).ConfigureAwait(false);
                 var missing = await _syncStore.GetUidlsMissingBodyAsync(accountKey, folderName).ConfigureAwait(false);
                 var (pending, total) = PlanBodyFill(summaries, missing, skipped, KeepsAllMail(account));
@@ -1502,11 +1542,15 @@ public class MailKitEmailService : IEmailService
         var uidsNeedingHeaders = serverUids
             .Where(u => !knownUidls.Contains(u.Id.ToString()))
             .ToList();
-        var uidsToList = uidsNeedingHeaders
+        var uidsToListAll = uidsNeedingHeaders
             .OrderByDescending(u => u.Id)
             .Take(headerLimit)
             .ToList();
+        // The newest FirstListing now; the rest by the background fill (StartBodyFill, below).
+        var uidsToList = uidsToListAll.Take(FirstListing).ToList();
+        _headersToList[$"{accountKey}|{imapFolderName}"] = uidsToListAll.Skip(FirstListing).ToList();
         // What stays on the server only after this run: "Load more" offers it (GetServerOnlyCount).
+        // The background listing lowers it as it goes.
         _serverOnlyCounts[$"{accountKey}|{imapFolderName}"] = ServerOnlyAfterSync(uidsNeedingHeaders.Count, uidsToList.Count);
 
         var newSummaries = new List<StoredMailSummary>();
