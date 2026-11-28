@@ -1,3 +1,5 @@
+using System.ComponentModel;
+
 namespace CORA.Data.Email;
 
 /// <summary>
@@ -6,7 +8,7 @@ namespace CORA.Data.Email;
 /// <see cref="FolderName"/>, <see cref="Uid"/> and <see cref="PartSpecifier"/>
 /// to stream the bytes on demand.
 /// </summary>
-public class AttachmentInfo
+public class AttachmentInfo : INotifyPropertyChanged
 {
     public string FolderName { get; set; } = string.Empty;
     public uint Uid { get; set; }
@@ -19,10 +21,48 @@ public class AttachmentInfo
     public long Size { get; set; }
 
     /// <summary>
-    /// Local cache file path for POP3 attachments already synced to disk. Empty for
-    /// IMAP, where attachments are streamed live via <see cref="PartSpecifier"/>.
+    /// Local cache file path of an attachment saved on this device. Empty for an IMAP
+    /// attachment over 5 MB in a big message, fetched from the server when opened
+    /// (claude/design-imap-headers-first.md).
     /// </summary>
     public string CachePath { get; set; } = string.Empty;
+
+    private bool _savedSinceShown;
+    private string? _status;
+
+    /// <summary>On this device: saved with the message, or downloaded since it was shown.</summary>
+    public bool IsOnDevice => _savedSinceShown || !string.IsNullOrEmpty(CachePath);
+
+    /// <summary>The attachment was just downloaded: the ☁ goes away.</summary>
+    public void MarkOnDevice()
+    {
+        _savedSinceShown = true;
+        OnDisplayChanged();
+    }
+
+    /// <summary>
+    /// Shown after the size while something happens to the attachment (the app passes its own
+    /// text, e.g. "Downloading…"); null when nothing is going on.
+    /// </summary>
+    public string? Status
+    {
+        get => _status;
+        set
+        {
+            if (_status == value)
+                return;
+            _status = value;
+            OnDisplayChanged();
+        }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    private void OnDisplayChanged()
+    {
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsOnDevice)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Display)));
+    }
 
     public string DisplaySize => Size switch
     {
@@ -31,7 +71,11 @@ public class AttachmentInfo
         _ => $"{Size} B",
     };
 
-    public string Display => $"{FileName} ({DisplaySize})";
+    /// <summary>"name (7.5 MB)", then " ☁" if it downloads when opened, or " — Downloading…" while it does.</summary>
+    public string Display =>
+        !string.IsNullOrEmpty(Status) ? $"{FileName} ({DisplaySize}) — {Status}"
+        : IsOnDevice ? $"{FileName} ({DisplaySize})"
+        : $"{FileName} ({DisplaySize}) ☁";
 }
 
 /// <summary>
