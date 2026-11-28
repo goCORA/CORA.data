@@ -50,6 +50,21 @@ public class MailKitEmailService : IEmailService
     internal const string SentFolderName = "Sent";
 
     /// <summary>
+    /// An IMAP account's device-only folder for mail kept from when the account was POP3
+    /// (Joe 2026-11-27): mail the server no longer has, kept on this device only, like Sent.
+    /// </summary>
+    internal const string KeptFromPop3FolderName = "From POP3";
+
+    /// <summary>goCORA's own folders that exist on this device only, for any account: Sent and From POP3.</summary>
+    private static bool IsLocalFolderName(string? folderFullName) =>
+        string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(folderFullName, KeptFromPop3FolderName, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>A folder whose mail is handled on this device only: every POP3 folder, and Sent / From POP3.</summary>
+    private static bool IsDeviceFolder(MailAccount account, string? folderFullName) =>
+        account.IsPop3 || IsLocalFolderName(folderFullName);
+
+    /// <summary>
     /// Local-only virtual folder (POP3 only) that holds deleted messages so they are never
     /// permanently lost. Deleting a POP3 message moves it here instead of removing it outright.
     /// A message the server no longer has stays where it is (see SyncFolderAsync). Because
@@ -577,6 +592,20 @@ public class MailKitEmailService : IEmailService
             Unread = 0,
         });
 
+        // Mail kept from when the account was POP3 (SettlePop3LeftoversAsync): listed while it has any.
+        var keptSummaries = await _syncStore.GetCachedSummariesAsync(imapAccountKey, KeptFromPop3FolderName, cancellationToken)
+            .ConfigureAwait(false);
+        if (keptSummaries.Count > 0)
+        {
+            result.Add(new MailFolderInfo
+            {
+                FullName = KeptFromPop3FolderName,
+                Name = KeptFromPop3FolderName,
+                Total = keptSummaries.Count,
+                Unread = keptSummaries.Count(s => !s.IsRead),
+            });
+        }
+
         await _syncStore.UpsertFoldersAsync(imapAccountKey, result, cancellationToken).ConfigureAwait(false);
 
         return result;
@@ -619,6 +648,16 @@ public class MailKitEmailService : IEmailService
             throw new ArgumentException("Folder full name must not be empty.", nameof(folderFullName));
 
         var account = RequireAccount();
+
+        // From POP3 goes away with its mail (device-only mail the user decided to let go).
+        if (string.Equals(folderFullName, KeptFromPop3FolderName, StringComparison.OrdinalIgnoreCase))
+        {
+            var keptKey = AccountKey(account);
+            foreach (var summary in await _syncStore.GetCachedSummariesAsync(keptKey, folderFullName, cancellationToken).ConfigureAwait(false))
+                await _syncStore.DeleteAsync(keptKey, folderFullName, summary.Uidl, cancellationToken).ConfigureAwait(false);
+            OnFoldersChanged();
+            return;
+        }
 
         if (IsReservedFolderName(folderFullName))
             throw new NotSupportedException("This folder is required by the app and cannot be deleted.");
@@ -718,6 +757,7 @@ public class MailKitEmailService : IEmailService
     private static bool IsReservedFolderName(string folderFullName) =>
         folderFullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ||
         folderFullName.Equals(SentFolderName, StringComparison.OrdinalIgnoreCase) ||
+        folderFullName.Equals(KeptFromPop3FolderName, StringComparison.OrdinalIgnoreCase) ||
         folderFullName.Equals(TrashFolderName, StringComparison.OrdinalIgnoreCase) ||
         folderFullName.Equals("Junk", StringComparison.OrdinalIgnoreCase);
 
@@ -840,9 +880,9 @@ public class MailKitEmailService : IEmailService
     public async Task<bool> SyncFolderAsync(
         string folderFullName, CancellationToken cancellationToken = default)
     {
-        // The Sent folder is local-only (synthesized in SaveSentCopyAsync); there is no
-        // server-side counterpart to sync against.
-        if (string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        // The Sent folder is local-only (synthesized in SaveSentCopyAsync), and so is From POP3;
+        // there is no server-side counterpart to sync against.
+        if (IsLocalFolderName(folderFullName))
             return false;
 
         var account = RequireAccount();
@@ -1361,7 +1401,7 @@ public class MailKitEmailService : IEmailService
         if (body is not null)
             return body;
 
-        if (!account.IsPop3 && !string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase)
+        if (!IsDeviceFolder(account, folderFullName)
             && await GetCachedSummaryForUidAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false)
                 is { IsLocalOnly: false })
         {
@@ -1643,7 +1683,7 @@ public class MailKitEmailService : IEmailService
         await _syncStore.SetReadStateAsync(accountKey, folderFullName, uidl, true, cancellationToken)
             .ConfigureAwait(false);
 
-        if (account.IsPop3 || string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsDeviceFolder(account, folderFullName))
             return;
 
         // Deliberately not awaited by the caller — see remarks above. Uses CancellationToken.None
@@ -1863,7 +1903,7 @@ public class MailKitEmailService : IEmailService
     {
         var account = RequireAccount();
 
-        if (string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsLocalFolderName(folderFullName))
         {
             var sentAccountKey = AccountKey(account);
             var sentUidl = await _syncStore.GetUidlForUidAsync(sentAccountKey, folderFullName, uid, cancellationToken)
@@ -1954,7 +1994,7 @@ public class MailKitEmailService : IEmailService
 
         var account = RequireAccount();
 
-        if (string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsLocalFolderName(folderFullName))
         {
             var sentAccountKey = AccountKey(account);
             foreach (var uid in uidList)
@@ -2088,7 +2128,7 @@ public class MailKitEmailService : IEmailService
     {
         var account = RequireAccount();
 
-        if (account.IsPop3 || string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsDeviceFolder(account, folderFullName))
         {
             const string junkFolder = "Junk";
             var accountKey = AccountKey(account);
@@ -2138,7 +2178,7 @@ public class MailKitEmailService : IEmailService
 
         var account = RequireAccount();
 
-        if (account.IsPop3 || string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsDeviceFolder(account, folderFullName))
         {
             const string junkFolder = "Junk";
             var accountKey = AccountKey(account);
@@ -2329,7 +2369,12 @@ public class MailKitEmailService : IEmailService
 
         var account = RequireAccount();
 
-        if (account.IsPop3 || string.Equals(sourceFolderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        // From POP3 only holds mail kept from POP3 days; server mail can't be filed there.
+        if (!account.IsPop3 && string.Equals(destinationFolderFullName, KeptFromPop3FolderName, StringComparison.OrdinalIgnoreCase)
+            && !IsDeviceFolder(account, sourceFolderFullName))
+            throw new InvalidOperationException("Mail from the server can't be moved into the From POP3 folder.");
+
+        if (IsDeviceFolder(account, sourceFolderFullName))
         {
             var acctKey = AccountKey(account);
             foreach (var uid in uidList)
@@ -2432,7 +2477,7 @@ public class MailKitEmailService : IEmailService
 
         var account = RequireAccount();
 
-        if (account.IsPop3)
+        if (IsDeviceFolder(account, folderFullName))
         {
             const string inboxFolder = "INBOX";
             var accountKey = AccountKey(account);
@@ -2483,7 +2528,7 @@ public class MailKitEmailService : IEmailService
 
         // POP3 has no server-side flags, and the Sent folder is local-only for every
         // account; persist the read state in the local cache instead in both cases.
-        if (account.IsPop3 || string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsDeviceFolder(account, folderFullName))
         {
             var accountKey = AccountKey(account);
             var uidl = await _syncStore.GetUidlForUidAsync(accountKey, folderFullName, uid, cancellationToken)
@@ -2532,7 +2577,7 @@ public class MailKitEmailService : IEmailService
 
         // POP3 has no server-side flags, and the Sent folder is local-only for every
         // account; persist the read state in the local cache instead in both cases.
-        if (account.IsPop3 || string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase))
+        if (IsDeviceFolder(account, folderFullName))
         {
             var accountKey = AccountKey(account);
             foreach (var uid in uidList)
@@ -2833,6 +2878,64 @@ public class MailKitEmailService : IEmailService
         MimeKit.Utils.DateUtils.TryParse(headers[HeaderId.Date] ?? string.Empty, out var date) ? date : DateTimeOffset.MinValue;
 
     /// <inheritdoc />
+    // ---- An account that was POP3 and is now IMAP (Joe 2026-11-27) --------------------------------
+
+    /// <summary>
+    /// The mail an IMAP account still has on this device from when it was POP3: Inbox messages
+    /// kept as device-only (the server no longer has them) and goCORA's POP3 folders. Empty for
+    /// a POP3 account. Per folder: the uidls.
+    /// </summary>
+    private async Task<Dictionary<string, List<string>>> Pop3LeftoversAsync(MailAccount account, CancellationToken cancellationToken)
+    {
+        var leftovers = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (account.IsPop3)
+            return leftovers;
+        var accountKey = AccountKey(account);
+
+        // An IMAP Inbox never marks its own mail device-only (mail gone from the server is
+        // removed), so a device-only Inbox message was kept by the POP3 sync.
+        var inbox = (await _syncStore.GetCachedSummariesAsync(accountKey, "INBOX", cancellationToken).ConfigureAwait(false))
+            .Where(s => s.IsLocalOnly).Select(s => s.Uidl).ToList();
+        if (inbox.Count > 0)
+            leftovers["INBOX"] = inbox;
+
+        // Folders the user made while the account was POP3 (an IMAP account's folders are on the server).
+        foreach (var folder in await _syncStore.GetCustomFoldersAsync(accountKey, cancellationToken).ConfigureAwait(false))
+        {
+            var uidls = (await _syncStore.GetCachedSummariesAsync(accountKey, folder, cancellationToken).ConfigureAwait(false))
+                .Select(s => s.Uidl).ToList();
+            leftovers[folder] = uidls;
+        }
+        return leftovers;
+    }
+
+    public async Task<int> CountPop3LeftoversAsync(MailAccount account, CancellationToken cancellationToken = default) =>
+        (await Pop3LeftoversAsync(account, cancellationToken).ConfigureAwait(false)).Values.Sum(u => u.Count);
+
+    public async Task<int> SettlePop3LeftoversAsync(MailAccount account, bool keep, CancellationToken cancellationToken = default)
+    {
+        var leftovers = await Pop3LeftoversAsync(account, cancellationToken).ConfigureAwait(false);
+        if (leftovers.Count == 0)
+            return 0;
+        var accountKey = AccountKey(account);
+        var count = 0;
+        foreach (var (folder, uidls) in leftovers)
+        {
+            foreach (var uidl in uidls)
+            {
+                if (keep)
+                    await _syncStore.MoveLocalMessageAsync(accountKey, folder, KeptFromPop3FolderName, uidl, cancellationToken).ConfigureAwait(false);
+                else
+                    await _syncStore.DeleteAsync(accountKey, folder, uidl, cancellationToken).ConfigureAwait(false);
+                count++;
+            }
+            if (!string.Equals(folder, "INBOX", StringComparison.OrdinalIgnoreCase))
+                await _syncStore.RemoveCustomFolderAsync(accountKey, folder, cancellationToken).ConfigureAwait(false);
+        }
+        OnFoldersChanged();
+        return count;
+    }
+
     public async Task<string?> FindVerificationCodeAsync(MailAccount account, DateTimeOffset sentAfter, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(account);

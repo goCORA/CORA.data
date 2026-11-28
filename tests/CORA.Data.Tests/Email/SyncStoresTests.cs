@@ -197,6 +197,39 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task AnAccountThatWasPop3_KeepsItsDeviceOnlyMailInFromPop3_OrDeletesIt()
+    {
+        var stores = await OpenAsync();
+        var mail = stores.MailSync;
+        var service = new MailKitEmailService(mail, stores.Blacklist);
+        var imap = new MailAccount { EmailAddress = "a@x.com", IncomingProtocol = IncomingProtocol.Imap };
+
+        // From the POP3 days: two Inbox messages the server dropped, one it still has (an IMAP sync
+        // replaces that one), and a folder made in goCORA with one message.
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("p1", 1, "<p1@x>"), Mail("p2", 2, "<p2@x>"), Mail("p3", 3, "<p3@x>")]);
+        await mail.MarkLocalOnlyAsync("a@x.com", "INBOX", ["p1", "p2"]);
+        await mail.AddCustomFolderAsync("a@x.com", "Receipts");
+        await mail.UpsertAsync("a@x.com", "Receipts", [Mail("p4", 1, "<p4@x>")]);
+
+        Assert.Equal(3, await service.CountPop3LeftoversAsync(imap));
+        Assert.Equal(0, await service.CountPop3LeftoversAsync(new MailAccount { EmailAddress = "a@x.com", IncomingProtocol = IncomingProtocol.Pop3 }));
+
+        Assert.Equal(3, await service.SettlePop3LeftoversAsync(imap, keep: true));
+        var kept = await mail.GetCachedSummariesAsync("a@x.com", MailKitEmailService.KeptFromPop3FolderName);
+        Assert.Equal(new[] { "p1", "p2", "p4" }, kept.Select(s => s.Uidl).Order());
+        Assert.Equal(new[] { "p3" }, (await mail.GetCachedSummariesAsync("a@x.com", "INBOX")).Select(s => s.Uidl));
+        Assert.Empty(await mail.GetCustomFoldersAsync("a@x.com"));
+        Assert.Equal(0, await service.CountPop3LeftoversAsync(imap));   // asked once only
+
+        // Deleting instead: nothing is moved.
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("p5", 5, "<p5@x>")]);
+        await mail.MarkLocalOnlyAsync("a@x.com", "INBOX", ["p5"]);
+        Assert.Equal(1, await service.SettlePop3LeftoversAsync(imap, keep: false));
+        Assert.Equal(new[] { "p3" }, (await mail.GetCachedSummariesAsync("a@x.com", "INBOX")).Select(s => s.Uidl));
+        Assert.Equal(3, (await mail.GetCachedSummariesAsync("a@x.com", MailKitEmailService.KeptFromPop3FolderName)).Count);
+    }
+
+    [Fact]
     public async Task MailGoneFromTheServer_StaysInItsFolder_AndKeepsItsBody()
     {
         var mail = (await OpenAsync()).MailSync;

@@ -42,6 +42,18 @@ public interface IEmailService
     /// </summary>
     Func<string, bool>? KeepAllMailLookup { get; set; }
 
+    /// <summary>
+    /// An IMAP account that used to be POP3: how many messages this device still has from then
+    /// that the server no longer has (device-only Inbox mail, and goCORA's POP3 folders). 0 for POP3.
+    /// </summary>
+    Task<int> CountPop3LeftoversAsync(MailAccount account, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Keeps that mail in the device-only folder "From POP3" (<paramref name="keep"/>), or deletes
+    /// it from this device. Returns how many messages it handled.
+    /// </summary>
+    Task<int> SettlePop3LeftoversAsync(MailAccount account, bool keep, CancellationToken cancellationToken = default);
+
     /// <summary>The account currently active, or null.</summary>
     MailAccount? CurrentAccount { get; }
 
