@@ -182,10 +182,17 @@ public interface IEmailService
     int GetServerOnlyCount(string folderFullName) => 0;
 
     /// <summary>
+    /// IMAP "Load more": lists the mail just older than the oldest saved message of the folder (50
+    /// at once, the rest of 500 in the background). False for POP3 (it downloads everything).
+    /// </summary>
+    Task<bool> ListOlderMailAsync(string folderFullName, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Connects to the server (POP3 via UIDL, IMAP via UID), diffs the server's message
-    /// identifiers against the local cache, downloads full messages only for new (or
-    /// not-yet-fully-cached) messages, and upserts them into the local store. Returns
-    /// true if new messages were found or stale cache entries were pruned.
+    /// identifiers against the local cache and brings in what's new. IMAP (headers first):
+    /// the first sync of a folder lists its newest 500 (50 at once, the rest in the background);
+    /// later syncs only mail newer than the newest saved message — older mail comes from
+    /// <see cref="ListOlderMailAsync"/>. Returns true if something changed.
     /// </summary>
     Task<bool> SyncFolderAsync(
         string folderFullName, CancellationToken cancellationToken = default);

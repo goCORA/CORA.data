@@ -906,6 +906,27 @@ public class MailKitEmailService : IEmailService
         }
     }
 
+    public async Task<bool> ListOlderMailAsync(string folderFullName, CancellationToken cancellationToken = default)
+    {
+        if (IsLocalFolderName(folderFullName))
+            return false;
+        var account = RequireAccount();
+        if (account.IsPop3)
+            return false;   // POP3 downloads everything already
+
+        // Same gate as SyncFolderAsync: one server conversation per folder at a time.
+        var state = _folderSyncStates.GetOrAdd($"{AccountKey(account)}|{folderFullName}", _ => new FolderSyncState());
+        await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            return await SyncImapFolderAsync(account, folderFullName, cancellationToken, olderMail: true).ConfigureAwait(false);
+        }
+        finally
+        {
+            state.Gate.Release();
+        }
+    }
+
     private async Task<bool> SyncFolderCoreAsync(
         MailAccount account, string folderFullName, CancellationToken cancellationToken)
     {
@@ -1503,7 +1524,7 @@ public class MailKitEmailService : IEmailService
     /// </summary>
 
     private async Task<bool> SyncImapFolderAsync(
-        MailAccount account, string folderFullName, CancellationToken cancellationToken)
+        MailAccount account, string folderFullName, CancellationToken cancellationToken, bool olderMail = false)
     {
         var imapFolderName = string.IsNullOrWhiteSpace(folderFullName) ? "INBOX" : folderFullName;
         var accountKey = AccountKey(account);
@@ -1516,17 +1537,26 @@ public class MailKitEmailService : IEmailService
         var serverUids = await folder.SearchAsync(SearchQuery.All, cancellationToken).ConfigureAwait(false);
         var serverUidls = serverUids.Select(u => u.Id.ToString()).ToList();
 
+        // Known: saved summaries plus deleted-message records (never listed again).
         var knownUidls = await _syncStore.GetKnownUidlsAsync(accountKey, imapFolderName, cancellationToken)
             .ConfigureAwait(false);
 
-        // Batch-fetch flags for every message currently on the server in one round-trip.
-        // This is cheap (no bodies) and lets us both seed the read state for newly-cached
-        // messages below and refresh the read state of already-cached messages so changes
-        // made elsewhere (webmail, another device) are reflected locally on every sync.
+        // What this device has for the folder. Read once: the read-state refresh, the pruning and
+        // which mail counts as "newer" all work from it (Joe 2026-11-28, Android: a sync of a big
+        // mailbox took 40 s rewriting every saved message's read flag and re-deleting records).
+        var cached = await _syncStore.GetCachedSummariesAsync(accountKey, imapFolderName, cancellationToken)
+            .ConfigureAwait(false);
+        var serverCached = cached.Where(s => !s.IsLocalOnly).ToList();   // rows with a server UID
+        var unreadCachedUidls = serverCached.Where(s => !s.IsRead).Select(s => s.Uidl).ToHashSet();
+
+        // Flags of the saved messages only (not the whole mailbox): what the read-state refresh needs.
+        // New messages bring their flags with their headers.
+        var cachedServerUidSet = serverCached.Select(s => s.Uid).ToHashSet();
         var flagsByUid = new Dictionary<UniqueId, MessageFlags>();
-        if (serverUids.Count > 0)
+        var uidsForFlags = serverUids.Where(u => unreadCachedUidls.Contains(u.Id.ToString())).ToList();
+        if (uidsForFlags.Count > 0)
         {
-            var flagItems = await folder.FetchAsync(serverUids, MessageSummaryItems.Flags, cancellationToken)
+            var flagItems = await folder.FetchAsync(uidsForFlags, MessageSummaryItems.Flags, cancellationToken)
                 .ConfigureAwait(false);
             foreach (var item in flagItems)
                 flagsByUid[item.UniqueId] = item.Flags ?? MessageFlags.None;
@@ -1535,14 +1565,24 @@ public class MailKitEmailService : IEmailService
         // Headers first (claude/design-imap-headers-first.md, Joe 2026-11-27): a sync only lists
         // messages (envelope, flags, structure), newest first, so the list shows in seconds even
         // for a big mailbox. Full copies are saved afterwards in the background (StartBodyFill),
-        // or straight away when a message is opened (GetOrFetchBodyAsync). Each sync lists at
-        // most MaxHeadersPerSync new messages (everything with Keep all mail); "Load more" lists
-        // the next ones (GetServerOnlyCount).
+        // or straight away when a message is opened (GetOrFetchBodyAsync).
+        // Which messages: the first sync of a folder, its newest MaxHeadersPerSync; after that a
+        // refresh lists only mail newer than the newest saved message, and "Load more"
+        // (ListOlderMailAsync) the mail just older than the oldest. Keep all mail: everything.
         var headerLimit = KeepsAllMail(account) ? int.MaxValue : MaxHeadersPerSync;
         var uidsNeedingHeaders = serverUids
             .Where(u => !knownUidls.Contains(u.Id.ToString()))
             .ToList();
-        var uidsToListAll = uidsNeedingHeaders
+        IEnumerable<UniqueId> candidates = uidsNeedingHeaders;
+        if (!KeepsAllMail(account) && cachedServerUidSet.Count > 0)
+        {
+            var newestSaved = cachedServerUidSet.Max();
+            var oldestSaved = cachedServerUidSet.Min();
+            candidates = olderMail
+                ? uidsNeedingHeaders.Where(u => u.Id < oldestSaved)
+                : uidsNeedingHeaders.Where(u => u.Id > newestSaved);
+        }
+        var uidsToListAll = candidates
             .OrderByDescending(u => u.Id)
             .Take(headerLimit)
             .ToList();
@@ -1559,8 +1599,7 @@ public class MailKitEmailService : IEmailService
             var items = await folder.FetchAsync(chunk, HeaderItems, cancellationToken).ConfigureAwait(false);
             var batch = items
                 .Where(item => item.Envelope is not null)
-                .Select(item => SummaryFromHeaders(item,
-                    flagsByUid.TryGetValue(item.UniqueId, out var flags) ? flags : item.Flags ?? MessageFlags.None))
+                .Select(item => SummaryFromHeaders(item, item.Flags ?? MessageFlags.None))
                 .ToList();
             if (batch.Count == 0)
                 continue;
@@ -1576,13 +1615,12 @@ public class MailKitEmailService : IEmailService
         // Refresh the local read state of every already-cached message from the server's
         // authoritative flags (messages just seeded above already have the right state via
         // newSummaries, but re-applying is harmless and keeps this simple).
-        var newlyCachedUidls = newSummaries.Select(s => s.Uidl).ToHashSet();
+        // Only messages unread here (flagsByUid holds just those): one that's already read needs
+        // no write, and rewriting it is what made every sync slow and report "new mail".
         var readStateRefreshCount = 0;
-        foreach (var uniqueId in serverUids)
+        foreach (var uniqueId in uidsForFlags)
         {
             var uidl = uniqueId.Id.ToString();
-            if (!knownUidls.Contains(uidl) || newlyCachedUidls.Contains(uidl))
-                continue;
 
             // Only ever let this passive refresh upgrade a message to read, never downgrade
             // it back to unread. The read flag is pushed to the server via a separate,
@@ -1603,16 +1641,11 @@ public class MailKitEmailService : IEmailService
         // (e.g. blacklisted mail filed under "Junk") carry a uidl from another folder that this
         // folder's server list will never contain, so they are excluded, as on POP3; the cached
         // rows are only read when there is something to prune.
+        // Only saved messages are checked: the deleted-message records in knownUidls are never on
+        // the server, and deleting them again on every sync counted as a change each time.
         var serverUidlSet = serverUidls.ToHashSet();
-        HashSet<string> localOnlyUidls = [];
-        if (knownUidls.Any(uidl => !serverUidlSet.Contains(uidl)))
-        {
-            var cachedForPrune = await _syncStore.GetCachedSummariesAsync(accountKey, imapFolderName, cancellationToken)
-                .ConfigureAwait(false);
-            localOnlyUidls = cachedForPrune.Where(s => s.IsLocalOnly).Select(s => s.Uidl).ToHashSet();
-        }
-
-        var staleUidls = FindStaleUidls(knownUidls, serverUidlSet, localOnlyUidls);
+        var localOnlyUidls = cached.Where(s => s.IsLocalOnly).Select(s => s.Uidl).ToHashSet();
+        var staleUidls = FindStaleUidls(cached.Select(s => s.Uidl), serverUidlSet, localOnlyUidls);
         foreach (var uidl in staleUidls)
             await _syncStore.DeleteAsync(accountKey, imapFolderName, uidl, cancellationToken).ConfigureAwait(false);
 
