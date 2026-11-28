@@ -43,6 +43,27 @@ public interface IEmailService
     Func<string, bool>? KeepAllMailLookup { get; set; }
 
     /// <summary>
+    /// Holds the background downloads (listing and saving messages) for <paramref name="duration"/>,
+    /// e.g. while the user scrolls: on phones they make the screen stutter. Called often; cheap.
+    /// </summary>
+    void PauseBackgroundDownloads(TimeSpan duration) { }
+
+    /// <summary>Ends a pause at once (e.g. goCORA back on screen after <c>PauseBackgroundDownloads</c> on sleep).</summary>
+    void ResumeBackgroundDownloads() { }
+
+    /// <summary>
+    /// The folder on screen: only its background saving runs (Keep all mail accounts excepted), so a
+    /// phone never downloads several folders at once (Joe 2026-11-28). Null: none.
+    /// </summary>
+    void SetForegroundFolder(string? accountKey, string? folderFullName) { }
+
+    /// <summary>How many of a folder's newest messages are saved in full in the background (default 500; phones 100).</summary>
+    int SavedInFullCount { get => 500; set { } }
+
+    /// <summary>Set by the app: whether background saving may run now (phones: Wi-Fi only). Null: always.</summary>
+    Func<bool>? BackgroundDownloadsAllowed { get => null; set { } }
+
+    /// <summary>
     /// An IMAP account that used to be POP3: how many messages this device still has from then
     /// that the server no longer has (device-only Inbox mail, and goCORA's POP3 folders). 0 for POP3.
     /// </summary>

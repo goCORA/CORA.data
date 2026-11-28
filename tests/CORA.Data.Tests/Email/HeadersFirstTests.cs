@@ -27,6 +27,19 @@ public class HeadersFirstTests
    }
 
    [Fact]
+   public void Phones_save_the_newest_100()
+   {
+      var summaries = Enumerable.Range(1, 800).Select(i => Mail((uint)i)).ToList();
+      var missing = summaries.Select(s => s.Uidl).ToHashSet();
+
+      var (pending, total) = MailKitEmailService.PlanBodyFill(summaries, missing, new HashSet<string>(), keepAll: false, newest: 100);
+
+      Assert.Equal(100, total);
+      Assert.Equal(800u, pending[0]);
+      Assert.Equal(701u, pending[^1]);
+   }
+
+   [Fact]
    public void Keep_all_mail_saves_everything()
    {
       var summaries = Enumerable.Range(1, 800).Select(i => Mail((uint)i)).ToList();

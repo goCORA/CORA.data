@@ -1118,6 +1118,65 @@ public class MailKitEmailService : IEmailService
     // servers refuse too many (Keep all mail starts one per folder).
     private readonly SemaphoreSlim _bodyFillGate = new(2, 2);
 
+    // Background downloads wait while the user scrolls or opens the menu (Joe 2026-11-28, Android:
+    // their allocations kept the garbage collector, and with it the screen, busy).
+    private long _backgroundPausedUntilTicks;
+
+    /// <summary>
+    /// How many of a folder's newest messages the background saves in full (the app sets 100 on
+    /// phones, Joe 2026-11-28). Older ones download when opened; Keep all mail saves everything.
+    /// </summary>
+    public int SavedInFullCount { get; set; } = NewestSavedInFull;
+
+    /// <summary>Set by the app: whether background saving may run now (phones: Wi-Fi only). Null: always.</summary>
+    public Func<bool>? BackgroundDownloadsAllowed { get; set; }
+
+    // "account|folder" on screen: only that folder's background saving runs (plus Keep all mail).
+    private volatile string? _foregroundFolderKey;
+
+    public void SetForegroundFolder(string? accountKey, string? folderFullName) =>
+        _foregroundFolderKey = accountKey is null || folderFullName is null
+            ? null
+            : $"{accountKey.Trim().ToLowerInvariant()}|{folderFullName}";
+
+    public void ResumeBackgroundDownloads() => Interlocked.Exchange(ref _backgroundPausedUntilTicks, 0);
+
+    // A background fill keeps going only for the folder on screen (or with Keep all mail), and
+    // its full copies only while the app allows (phones: Wi-Fi).
+    private bool MayFill(MailAccount account, string key) =>
+        KeepsAllMail(account)
+        || string.Equals(_foregroundFolderKey, key, StringComparison.OrdinalIgnoreCase);
+
+    private bool MaySaveBodies()
+    {
+        try
+        {
+            return BackgroundDownloadsAllowed?.Invoke() ?? true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A short breath between background downloads, so they never run flat out.</summary>
+    private static readonly TimeSpan BackgroundGap = TimeSpan.FromMilliseconds(60);
+
+    public void PauseBackgroundDownloads(TimeSpan duration)
+    {
+        var until = DateTime.UtcNow.Add(duration).Ticks;
+        if (until > Interlocked.Read(ref _backgroundPausedUntilTicks))
+            Interlocked.Exchange(ref _backgroundPausedUntilTicks, until);
+    }
+
+    // Before each background step: wait out a pause, then the gap.
+    private async Task WaitForQuietAsync()
+    {
+        while (DateTime.UtcNow.Ticks < Interlocked.Read(ref _backgroundPausedUntilTicks))
+            await Task.Delay(250).ConfigureAwait(false);
+        await Task.Delay(BackgroundGap).ConfigureAwait(false);
+    }
+
     private bool KeepsAllMail(MailAccount account)
     {
         try
@@ -1159,10 +1218,11 @@ public class MailKitEmailService : IEmailService
     /// not local-only; <paramref name="skipped"/> failed earlier in this run.
     /// </summary>
     internal static (List<uint> Pending, int Total) PlanBodyFill(
-        IEnumerable<StoredMailSummary> summaries, ISet<string> missingBody, ISet<string> skipped, bool keepAll)
+        IEnumerable<StoredMailSummary> summaries, ISet<string> missingBody, ISet<string> skipped, bool keepAll,
+        int newest = NewestSavedInFull)
     {
         var ordered = summaries.Where(s => !s.IsLocalOnly).OrderByDescending(s => s.Uid);
-        var target = (keepAll ? ordered : ordered.Take(NewestSavedInFull)).ToList();
+        var target = (keepAll ? ordered : ordered.Take(newest)).ToList();
         var pending = target
             .Where(s => missingBody.Contains(s.Uidl) && !skipped.Contains(s.Uidl))
             .Select(s => s.Uid)
@@ -1204,10 +1264,10 @@ public class MailKitEmailService : IEmailService
         IMailFolder? folder = null;
         try
         {
-            while (_accounts.Contains(account))
+            var key = $"{accountKey}|{folderName}";
+            while (_accounts.Contains(account) && MayFill(account, key))
             {
                 // First the messages the sync left to list (headers only), then the full copies.
-                var key = $"{accountKey}|{folderName}";
                 if (_headersToList.TryRemove(key, out var toList) && toList.Count > 0)
                 {
                     if (imap is null)
@@ -1219,8 +1279,13 @@ public class MailKitEmailService : IEmailService
                     var listed = 0;
                     foreach (var chunk in toList.Chunk(HeaderChunkSize))
                     {
-                        if (!_accounts.Contains(account))
+                        await WaitForQuietAsync().ConfigureAwait(false);
+                        if (!_accounts.Contains(account) || !MayFill(account, key))
+                        {
+                            // Left for the next time this folder is on screen.
+                            _headersToList.TryAdd(key, toList.Skip(listed).ToList());
                             return;
+                        }
                         var items = await folder!.FetchAsync(chunk, HeaderItems, CancellationToken.None).ConfigureAwait(false);
                         var batch = items
                             .Where(item => item.Envelope is not null)
@@ -1237,7 +1302,10 @@ public class MailKitEmailService : IEmailService
 
                 var summaries = await _syncStore.GetCachedSummariesAsync(accountKey, folderName).ConfigureAwait(false);
                 var missing = await _syncStore.GetUidlsMissingBodyAsync(accountKey, folderName).ConfigureAwait(false);
-                var (pending, total) = PlanBodyFill(summaries, missing, skipped, KeepsAllMail(account));
+                // Only the folder on screen (Joe 2026-11-28), and full copies only while allowed.
+                if (!MayFill(account, key) || !MaySaveBodies())
+                    return;
+                var (pending, total) = PlanBodyFill(summaries, missing, skipped, KeepsAllMail(account), SavedInFullCount);
                 var saved = total - pending.Count;
                 MailDownloadProgress?.Invoke(this, new MailDownloadStatus(accountKey, folderName, saved, total));
                 if (pending.Count == 0)
@@ -1253,7 +1321,8 @@ public class MailKitEmailService : IEmailService
                 // A batch, then the plan again: Keep all mail may have changed, mail come or gone.
                 foreach (var uid in pending.Take(50))
                 {
-                    if (!_accounts.Contains(account))
+                    await WaitForQuietAsync().ConfigureAwait(false);
+                    if (!_accounts.Contains(account) || !MayFill(account, key) || !MaySaveBodies())
                         return;
                     try
                     {
@@ -1308,16 +1377,36 @@ public class MailKitEmailService : IEmailService
         StoredMailBody body;
         if (info.Body is null || info.Size is null || info.Size <= WholeMessageMaxBytes)
         {
-            MimeMessage mime;
+            // Through a temporary file, parsed with its content left in the file: far less memory
+            // per message than parsing it in memory (Android stutter, Joe 2026-11-28).
+            var temp = Path.GetTempFileName();
             try
             {
-                mime = await folder.GetMessageAsync(uid, cancellationToken).ConfigureAwait(false);
+                try
+                {
+                    await using var download = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None);
+                    using var stream = await folder.GetStreamAsync(uid, cancellationToken).ConfigureAwait(false);
+                    await stream.CopyToAsync(download, cancellationToken).ConfigureAwait(false);
+                }
+                catch (MessageNotFoundException)
+                {
+                    return false;
+                }
+                await using var file = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read);
+                using var mime = await MimeMessage.LoadAsync(file, persistent: true, cancellationToken).ConfigureAwait(false);
+                body = await BodyFromMimeAsync(mime, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
             }
-            catch (MessageNotFoundException)
+            finally
             {
-                return false;
+                try
+                {
+                    File.Delete(temp);
+                }
+                catch
+                {
+                    // A temp file left behind is cleaned up by the system.
+                }
             }
-            body = await BodyFromMimeAsync(mime, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
         }
         else
         {
@@ -1336,27 +1425,15 @@ public class MailKitEmailService : IEmailService
         for (var a = 0; a < attachments.Count; a++)
         {
             var part = attachments[a];
-            var partSpecifier = a.ToString();
-            var fileName = part.FileName ?? "attachment";
-
-            await using var partStream = new MemoryStream();
-            // A part without content (malformed mail) is kept as an empty attachment.
-            if (part.Content is not null)
-                await part.Content.DecodeToAsync(partStream, cancellationToken).ConfigureAwait(false);
-            partStream.Position = 0;
-
-            var cachePath = await _syncStore.SaveAttachmentAsync(
-                accountKey, folderName, uidl, partSpecifier, fileName, partStream, cancellationToken)
-                .ConfigureAwait(false);
-
-            storedAttachments.Add(new StoredMailAttachment
+            var stored = new StoredMailAttachment
             {
-                PartSpecifier = partSpecifier,
-                FileName = fileName,
+                PartSpecifier = a.ToString(),
+                FileName = part.FileName ?? "attachment",
                 ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
-                Size = partStream.Length,
-                CachePath = cachePath,
-            });
+            };
+            // Through a temporary file, not memory: fewer large allocations on phones.
+            await SaveDecodedPartAsync(part, accountKey, folderName, uidl, stored, cancellationToken).ConfigureAwait(false);
+            storedAttachments.Add(stored);
         }
 
         return new StoredMailBody
@@ -1423,13 +1500,23 @@ public class MailKitEmailService : IEmailService
         StoredMailAttachment stored, CancellationToken cancellationToken)
     {
         var entity = await folder.GetBodyPartAsync(uid, part, cancellationToken).ConfigureAwait(false);
+        await SaveDecodedPartAsync(entity as MimePart, accountKey, folderName, uidl, stored, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    // Decodes a part into a temporary file, saves it in the attachment cache, and fills in the
+    // stored attachment's path and size. A part without content (malformed mail) is kept empty.
+    private async Task SaveDecodedPartAsync(
+        MimePart? mimePart, string accountKey, string folderName, string uidl,
+        StoredMailAttachment stored, CancellationToken cancellationToken)
+    {
         var temp = Path.GetTempFileName();
         try
         {
             await using (var file = new FileStream(temp, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
             {
-                if (entity is MimePart { Content: not null } mimePart)
-                    await mimePart.Content.DecodeToAsync(file, cancellationToken).ConfigureAwait(false);
+                if (mimePart?.Content is { } content)
+                    await content.DecodeToAsync(file, cancellationToken).ConfigureAwait(false);
                 file.Position = 0;
                 stored.CachePath = await _syncStore.SaveAttachmentAsync(
                     accountKey, folderName, uidl, stored.PartSpecifier, stored.FileName, file, cancellationToken)
