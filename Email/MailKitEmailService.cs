@@ -839,9 +839,9 @@ public class MailKitEmailService : IEmailService
         var cacheFolder = string.IsNullOrWhiteSpace(folderFullName) ? "INBOX" : folderFullName;
         var accountKey = AccountKey(account);
 
-        var cached = await _syncStore.GetCachedSummariesAsync(accountKey, cacheFolder, cancellationToken)
+        // Counted, not read: this runs after every load and sync (Joe 2026-11-28).
+        return await _syncStore.CountCachedAsync(accountKey, cacheFolder, cancellationToken)
             .ConfigureAwait(false);
-        return cached.Count;
     }
 
     // Per account+folder coalescing of syncs; see SyncFolderAsync.

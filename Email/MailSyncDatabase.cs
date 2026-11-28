@@ -281,6 +281,35 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
     private static string MakeKey(string accountKey, string folderFullName, string uidl) =>
         string.Join("|", accountKey, folderFullName, uidl);
 
+    // One folder's rows, read through the _id index ("account|folder|uidl"). Finding them by
+    // AccountKey and FolderName used one of those indexes and then loaded every row of the whole
+    // account (or every account's rows of that folder name) to pick out the folder: about 400 ms
+    // for the first page of a big mailbox, and every saved body on each background-fill plan
+    // (Joe 2026-11-28). The check after the index keeps a folder whose name starts like this one
+    // followed by "|" out. Case-insensitive, like LiteDB's own comparisons.
+    private static string FolderPrefix(string accountKey, string folderFullName) =>
+        MakeKey(accountKey, folderFullName, string.Empty);
+
+    private static bool InFolder(string rowAccount, string rowFolder, string accountKey, string folderFullName) =>
+        string.Equals(rowAccount, accountKey, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(rowFolder, folderFullName, StringComparison.OrdinalIgnoreCase);
+
+    private IEnumerable<MailSummaryDoc> SummariesIn(string accountKey, string folderFullName) =>
+        _summaries.Find(Query.StartsWith("_id", FolderPrefix(accountKey, folderFullName)))
+            .Where(s => InFolder(s.AccountKey, s.FolderName, accountKey, folderFullName));
+
+    private IEnumerable<MessageBodyDoc> BodiesIn(string accountKey, string folderFullName) =>
+        _bodies.Find(Query.StartsWith("_id", FolderPrefix(accountKey, folderFullName)))
+            .Where(b => InFolder(b.AccountKey, b.FolderName, accountKey, folderFullName));
+
+    private IEnumerable<DeletedUidlDoc> DeletedIn(string accountKey, string folderFullName) =>
+        _deletedUidls.Find(Query.StartsWith("_id", FolderPrefix(accountKey, folderFullName)))
+            .Where(d => InFolder(d.AccountKey, d.FolderName, accountKey, folderFullName));
+
+    /// <summary>How many messages are cached in a folder, counted on the _id index.</summary>
+    public Task<int> CountCachedAsync(string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
+        Task.Run(() => _summaries.Count(Query.StartsWith("_id", FolderPrefix(accountKey, folderFullName))), cancellationToken);
+
     /// <summary>
     /// Repairs Trash rows written by an older, buggy version of <see cref="MoveToTrashAsync"/>
     /// that cleared Uidl to string.Empty instead of keeping it in sync with the row's id.
@@ -322,10 +351,10 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         {
             var result = new HashSet<string>();
 
-            foreach (var s in _summaries.Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName))
+            foreach (var s in SummariesIn(accountKey, folderFullName))
                 result.Add(s.Uidl);
 
-            foreach (var d in _deletedUidls.Find(d => d.AccountKey == accountKey && d.FolderName == folderFullName))
+            foreach (var d in DeletedIn(accountKey, folderFullName))
                 result.Add(d.Uidl);
 
             return result;
@@ -335,14 +364,19 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
         Task.Run(() =>
         {
-            var summaryUidls = _summaries
-                .Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName)
+            var summaryUidls = SummariesIn(accountKey, folderFullName)
                 .Select(s => s.Uidl)
                 .ToHashSet();
 
-            var bodyUidls = _bodies
-                .Find(b => b.AccountKey == accountKey && b.FolderName == folderFullName)
-                .Select(b => b.Uidl)
+            // Only the ids, read from the _id index ("account|folder|uidl"): reading the body rows
+            // themselves (every saved body, compressed text and all) on each plan of the background
+            // fill was what made Android stutter (Joe 2026-11-28).
+            var prefix = FolderPrefix(accountKey, folderFullName);
+            var bodyUidls = _bodies.Query()
+                .Where(Query.StartsWith("_id", prefix))
+                .Select(b => b.Id)
+                .ToEnumerable()
+                .Select(id => id[prefix.Length..])
                 .ToHashSet();
 
             summaryUidls.ExceptWith(bodyUidls);
@@ -391,8 +425,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
         Task.Run(() =>
         {
-            var docs = _summaries
-                .Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName)
+            var docs = SummariesIn(accountKey, folderFullName)
                 .OrderByDescending(s => s.Date)
                 .ToList();
 
@@ -470,7 +503,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             if (!_repairedFolders.TryAdd(MakeKey(accountKey, folderFullName, "__dupe-check__"), 0))
                 return;
 
-            var docs = _summaries.Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName).ToList();
+            var docs = SummariesIn(accountKey, folderFullName).ToList();
             RepairDuplicateUids(accountKey, folderFullName, docs);
         }, cancellationToken);
 
@@ -537,8 +570,8 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
     public Task<string?> GetUidlForUidAsync(
         string accountKey, string folderFullName, uint uid, CancellationToken cancellationToken = default) =>
         Task.Run(() =>
-            _summaries
-                .Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName && s.Uid == uid)
+            SummariesIn(accountKey, folderFullName)
+                .Where(s => s.Uid == uid)
                 .Select(s => (string?)RepairUidlIfEmpty(s))
                 .FirstOrDefault(), cancellationToken);
 
@@ -686,8 +719,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
 
     private uint SeedUidCounter(string accountKey, string folderFullName)
     {
-        var maxUid = _summaries
-            .Find(s => s.AccountKey == accountKey && s.FolderName == folderFullName)
+        var maxUid = SummariesIn(accountKey, folderFullName)
             .Select(s => (uint?)s.Uid)
             .Max();
         return maxUid ?? 0;
@@ -959,7 +991,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                     var accountKey = summary.AccountKey;
                     var folderName = summary.FolderName;
                     if (!usedUids.TryGetValue((accountKey, folderName), out var uids))
-                        usedUids[(accountKey, folderName)] = uids = _summaries.Find(s => s.AccountKey == accountKey && s.FolderName == folderName).Select(s => s.Uid).ToHashSet();
+                        usedUids[(accountKey, folderName)] = uids = SummariesIn(accountKey, folderName).Select(s => s.Uid).ToHashSet();
                     if (!uids.Add(summary.Uid))
                     {
                         summary.Uid = NextUid(accountKey, folderName);
@@ -1188,7 +1220,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 _customFolders.Upsert(customFolder);
             }
 
-            foreach (var summary in _summaries.Find(s => s.AccountKey == accountKey && s.FolderName == oldFolderFullName).ToList())
+            foreach (var summary in SummariesIn(accountKey, oldFolderFullName).ToList())
             {
                 _summaries.Delete(summary.Id);
                 summary.Id = MakeKey(accountKey, newFolderFullName, summary.Uidl);
@@ -1196,7 +1228,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 _summaries.Upsert(summary);
             }
 
-            foreach (var body in _bodies.Find(b => b.AccountKey == accountKey && b.FolderName == oldFolderFullName).ToList())
+            foreach (var body in BodiesIn(accountKey, oldFolderFullName).ToList())
             {
                 _bodies.Delete(body.Id);
                 body.Id = MakeKey(accountKey, newFolderFullName, body.Uidl);
@@ -1204,7 +1236,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 _bodies.Upsert(body);
             }
 
-            foreach (var tombstone in _deletedUidls.Find(d => d.AccountKey == accountKey && d.FolderName == oldFolderFullName).ToList())
+            foreach (var tombstone in DeletedIn(accountKey, oldFolderFullName).ToList())
             {
                 _deletedUidls.Delete(tombstone.Id);
                 tombstone.Id = MakeKey(accountKey, newFolderFullName, tombstone.Uidl);

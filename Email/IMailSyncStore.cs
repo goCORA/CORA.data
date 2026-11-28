@@ -173,6 +173,11 @@ public interface IMailSyncStore
     Task<List<StoredMailSummary>> GetCachedSummariesAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default);
 
+    /// <summary>How many messages are cached for the given account/folder.</summary>
+    async Task<int> CountCachedAsync(
+        string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
+        (await GetCachedSummariesAsync(accountKey, folderFullName, cancellationToken).ConfigureAwait(false)).Count;
+
     /// <summary>
     /// Fills in <see cref="StoredMailSummary.To"/> for cached messages that don't have one yet
     /// (uidl → To), e.g. from their stored bodies. A summary that already has a To is left alone.

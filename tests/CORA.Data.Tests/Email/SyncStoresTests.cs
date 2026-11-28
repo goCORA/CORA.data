@@ -254,6 +254,26 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task FolderReads_SeeOnlyTheirOwnFolder_AndBodiesAreFoundByTheirIds()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "Work", [Mail("1", 1, "<w1@x>"), Mail("2", 2, "<w2@x>")]);
+        await mail.UpsertAsync("a@x.com", "Work/Old", [Mail("3", 3, "<o3@x>")]);
+        await mail.UpsertAsync("a@x.com.au", "Work", [Mail("4", 4, "<au4@x>")]);
+        await mail.UpsertAsync("b@x.com", "Work", [Mail("5", 5, "<b5@x>")]);
+        await mail.UpsertBodyAsync("a@x.com", "Work", "1", new StoredMailBody { TextBody = "one" });
+        await mail.UpsertBodyAsync("a@x.com", "Work/Old", "3", new StoredMailBody { TextBody = "three" });
+
+        var rows = await mail.GetCachedSummariesAsync("a@x.com", "Work");
+        Assert.Equal(new[] { "1", "2" }, rows.Select(r => r.Uidl).Order());
+        Assert.Equal(2, await mail.CountCachedAsync("a@x.com", "Work"));
+        Assert.Equal(1, await mail.CountCachedAsync("a@x.com", "Work/Old"));
+        Assert.Equal(new[] { "2" }, await mail.GetUidlsMissingBodyAsync("a@x.com", "Work"));
+        Assert.Empty(await mail.GetUidlsMissingBodyAsync("a@x.com", "Work/Old"));
+        Assert.Equal(new[] { "1", "2" }, (await mail.GetKnownUidlsAsync("a@x.com", "Work")).Order());
+    }
+
+    [Fact]
     public async Task FirstSync_MatchesContacts_ByEmail_OrByNameAndPhone_WhenNeitherHasAnEmail()
     {
         var store = (await OpenAsync()).Contacts;
