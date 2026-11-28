@@ -1008,15 +1008,419 @@ public class MailKitEmailService : IEmailService
         return pop3Changed;
     }
 
+    /// <summary>Messages still only on the server after a sync that needed <paramref name="needingFetch"/> and downloaded at most <paramref name="fetching"/> of them.</summary>
+    internal static int ServerOnlyAfterSync(int needingFetch, int fetching) => Math.Max(0, needingFetch - fetching);
+
+    // ---- IMAP: headers first, full copies in the background (claude/design-imap-headers-first.md) ----
+
+    /// <summary>New messages one sync lists (headers only), newest first; "Load more" lists the next ones.</summary>
+    internal const int MaxHeadersPerSync = 500;
+
+    /// <summary>How many of a folder's newest messages are saved in full on the device (all with Keep all mail).</summary>
+    internal const int NewestSavedInFull = 500;
+
+    /// <summary>Attachments up to this size (decoded) are saved with the message; bigger ones download when opened.</summary>
+    internal const long MaxSavedAttachmentBytes = 5L * 1024 * 1024;
+
+    /// <summary>
+    /// A message up to this size on the server is downloaded whole (every attachment in it is then
+    /// at most about 5 MB decoded); a bigger one is saved part by part.
+    /// </summary>
+    internal const long WholeMessageMaxBytes = 7L * 1024 * 1024;
+
+    private const int HeaderChunkSize = 100;
+
+    private const MessageSummaryItems HeaderItems =
+        MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope | MessageSummaryItems.Flags |
+        MessageSummaryItems.BodyStructure | MessageSummaryItems.References | MessageSummaryItems.InternalDate;
+
+    public Func<string, bool>? KeepAllMailLookup { get; set; }
+
+    public event EventHandler<MailDownloadStatus>? MailDownloadProgress;
+
+    // Per account+folder: a background body fill is running or waiting.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _bodyFills =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    // At most two body fills at a time over all accounts: each holds an IMAP connection, and
+    // servers refuse too many (Keep all mail starts one per folder).
+    private readonly SemaphoreSlim _bodyFillGate = new(2, 2);
+
+    private bool KeepsAllMail(MailAccount account)
+    {
+        try
+        {
+            return KeepAllMailLookup?.Invoke(AccountKey(account)) == true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>A cached summary built from an IMAP listing (envelope + structure), before the message is downloaded.</summary>
+    internal static StoredMailSummary SummaryFromHeaders(IMessageSummary item, MessageFlags flags)
+    {
+        var envelope = item.Envelope;
+        return new StoredMailSummary
+        {
+            Uidl = item.UniqueId.Id.ToString(),
+            Uid = item.UniqueId.Id,
+            From = envelope.From?.ToString() ?? string.Empty,
+            To = envelope.To?.ToString() ?? string.Empty,
+            Subject = envelope.Subject ?? string.Empty,
+            Date = envelope.Date ?? item.InternalDate ?? DateTimeOffset.MinValue,
+            IsRead = flags.HasFlag(MessageFlags.Seen),
+            HasAttachments = item.Body is not null && item.Attachments.Any(),
+            MessageId = BareMessageId(envelope.MessageId),
+            InReplyTo = BareMessageId(envelope.InReplyTo),
+            References = item.References is { Count: > 0 } references ? string.Join(' ', references) : string.Empty,
+        };
+    }
+
+    // Stored like MimeMessage.MessageId / InReplyTo: without the angle brackets.
+    private static string BareMessageId(string? id) => (id ?? string.Empty).Trim().Trim('<', '>');
+
+    /// <summary>
+    /// Which messages a body fill still has to save, newest first, and how many it aims for:
+    /// the newest <see cref="NewestSavedInFull"/> (all with <paramref name="keepAll"/>) that are
+    /// not local-only; <paramref name="skipped"/> failed earlier in this run.
+    /// </summary>
+    internal static (List<uint> Pending, int Total) PlanBodyFill(
+        IEnumerable<StoredMailSummary> summaries, ISet<string> missingBody, ISet<string> skipped, bool keepAll)
+    {
+        var ordered = summaries.Where(s => !s.IsLocalOnly).OrderByDescending(s => s.Uid);
+        var target = (keepAll ? ordered : ordered.Take(NewestSavedInFull)).ToList();
+        var pending = target
+            .Where(s => missingBody.Contains(s.Uidl) && !skipped.Contains(s.Uidl))
+            .Select(s => s.Uid)
+            .ToList();
+        return (pending, target.Count);
+    }
+
+    /// <summary>Starts saving a folder's full copies in the background, unless that's already running.</summary>
+    private void StartBodyFill(MailAccount account, string folderName)
+    {
+        var key = $"{AccountKey(account)}|{folderName}";
+        if (!_bodyFills.TryAdd(key, 0))
+            return;
+        _ = Task.Run(async () =>
+        {
+            await _bodyFillGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await FillBodiesAsync(account, folderName).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                // The next sync of the folder starts it again.
+                System.Diagnostics.Debug.WriteLine($"[BodyFill] {key}: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                _bodyFillGate.Release();
+                _bodyFills.TryRemove(key, out _);
+            }
+        });
+    }
+
+    private async Task FillBodiesAsync(MailAccount account, string folderName)
+    {
+        var accountKey = AccountKey(account);
+        var skipped = new HashSet<string>(StringComparer.Ordinal);
+        ImapClient? imap = null;
+        IMailFolder? folder = null;
+        try
+        {
+            while (_accounts.Contains(account))
+            {
+                var summaries = await _syncStore.GetCachedSummariesAsync(accountKey, folderName).ConfigureAwait(false);
+                var missing = await _syncStore.GetUidlsMissingBodyAsync(accountKey, folderName).ConfigureAwait(false);
+                var (pending, total) = PlanBodyFill(summaries, missing, skipped, KeepsAllMail(account));
+                var saved = total - pending.Count;
+                MailDownloadProgress?.Invoke(this, new MailDownloadStatus(accountKey, folderName, saved, total));
+                if (pending.Count == 0)
+                    return;
+
+                if (imap is null)
+                {
+                    imap = await ConnectImapAsync(account, CancellationToken.None).ConfigureAwait(false);
+                    folder = await OpenFolderAsync(imap, folderName, FolderAccess.ReadOnly, CancellationToken.None)
+                        .ConfigureAwait(false);
+                }
+
+                // A batch, then the plan again: Keep all mail may have changed, mail come or gone.
+                foreach (var uid in pending.Take(50))
+                {
+                    if (!_accounts.Contains(account))
+                        return;
+                    try
+                    {
+                        if (!await SaveBodyAsync(folder!, accountKey, folderName, new UniqueId(uid), CancellationToken.None)
+                                .ConfigureAwait(false))
+                            skipped.Add(uid.ToString());
+                    }
+                    catch (Exception ex) when (ex is not ServiceNotConnectedException and not IOException)
+                    {
+                        System.Diagnostics.Debug.WriteLine($"[BodyFill] {folderName} UID {uid}: {ex.Message}");
+                        skipped.Add(uid.ToString());
+                    }
+                    saved++;
+                    MailDownloadProgress?.Invoke(this, new MailDownloadStatus(accountKey, folderName, Math.Min(saved, total), total));
+                }
+            }
+        }
+        finally
+        {
+            if (imap is not null)
+            {
+                try
+                {
+                    await imap.DisconnectAsync(true, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best effort.
+                }
+                imap.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Downloads one IMAP message and stores its body: whole if it's up to
+    /// <see cref="WholeMessageMaxBytes"/>, otherwise text and HTML plus attachments up to
+    /// <see cref="MaxSavedAttachmentBytes"/> (bigger ones are kept as a placeholder with their
+    /// server part, fetched when opened). False when the server no longer has it.
+    /// </summary>
+    private async Task<bool> SaveBodyAsync(
+        IMailFolder folder, string accountKey, string folderName, UniqueId uid, CancellationToken cancellationToken)
+    {
+        var info = (await folder.FetchAsync(new[] { uid },
+                MessageSummaryItems.UniqueId | MessageSummaryItems.Size | MessageSummaryItems.BodyStructure | MessageSummaryItems.Envelope,
+                cancellationToken).ConfigureAwait(false))
+            .FirstOrDefault();
+        if (info is null)
+            return false;
+        var uidl = uid.Id.ToString();
+
+        StoredMailBody body;
+        if (info.Body is null || info.Size is null || info.Size <= WholeMessageMaxBytes)
+        {
+            MimeMessage mime;
+            try
+            {
+                mime = await folder.GetMessageAsync(uid, cancellationToken).ConfigureAwait(false);
+            }
+            catch (MessageNotFoundException)
+            {
+                return false;
+            }
+            body = await BodyFromMimeAsync(mime, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            body = await BodyFromPartsAsync(folder, info, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
+        }
+
+        await _syncStore.UpsertBodyAsync(accountKey, folderName, uidl, body, cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<StoredMailBody> BodyFromMimeAsync(
+        MimeMessage mime, string accountKey, string folderName, string uidl, CancellationToken cancellationToken)
+    {
+        var attachments = mime.Attachments.OfType<MimePart>().ToList();
+        var storedAttachments = new List<StoredMailAttachment>();
+        for (var a = 0; a < attachments.Count; a++)
+        {
+            var part = attachments[a];
+            var partSpecifier = a.ToString();
+            var fileName = part.FileName ?? "attachment";
+
+            await using var partStream = new MemoryStream();
+            // A part without content (malformed mail) is kept as an empty attachment.
+            if (part.Content is not null)
+                await part.Content.DecodeToAsync(partStream, cancellationToken).ConfigureAwait(false);
+            partStream.Position = 0;
+
+            var cachePath = await _syncStore.SaveAttachmentAsync(
+                accountKey, folderName, uidl, partSpecifier, fileName, partStream, cancellationToken)
+                .ConfigureAwait(false);
+
+            storedAttachments.Add(new StoredMailAttachment
+            {
+                PartSpecifier = partSpecifier,
+                FileName = fileName,
+                ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
+                Size = partStream.Length,
+                CachePath = cachePath,
+            });
+        }
+
+        return new StoredMailBody
+        {
+            To = mime.To?.ToString() ?? string.Empty,
+            TextBody = mime.TextBody,
+            HtmlBody = mime.HtmlBody,
+            Attachments = storedAttachments,
+        };
+    }
+
+    // A big message: its text, HTML and small attachments only; big attachments wait until opened.
+    private async Task<StoredMailBody> BodyFromPartsAsync(
+        IMailFolder folder, IMessageSummary info, string accountKey, string folderName, string uidl,
+        CancellationToken cancellationToken)
+    {
+        var uid = info.UniqueId;
+        string? text = null, html = null;
+        if (info.TextBody is { } textPart
+            && await folder.GetBodyPartAsync(uid, textPart, cancellationToken).ConfigureAwait(false) is TextPart plain)
+            text = plain.Text;
+        if (info.HtmlBody is { } htmlPart
+            && await folder.GetBodyPartAsync(uid, htmlPart, cancellationToken).ConfigureAwait(false) is TextPart rich)
+            html = rich.Text;
+
+        var parts = info.Attachments.Where(p => p is not BodyPartMessage).ToList();
+        var storedAttachments = new List<StoredMailAttachment>();
+        for (var a = 0; a < parts.Count; a++)
+        {
+            var part = parts[a];
+            var stored = new StoredMailAttachment
+            {
+                PartSpecifier = a.ToString(),
+                FileName = part.FileName ?? "attachment",
+                ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
+                Size = DecodedSize(part),
+                ServerPart = part.PartSpecifier,
+            };
+            if (stored.Size <= MaxSavedAttachmentBytes)
+                await SaveServerPartAsync(folder, uid, part, accountKey, folderName, uidl, stored, cancellationToken)
+                    .ConfigureAwait(false);
+            storedAttachments.Add(stored);
+        }
+
+        return new StoredMailBody
+        {
+            To = info.Envelope?.To?.ToString() ?? string.Empty,
+            TextBody = text,
+            HtmlBody = html,
+            Attachments = storedAttachments,
+        };
+    }
+
+    /// <summary>A part's size once decoded, from its size on the server (base64 is about 4/3 bigger).</summary>
+    internal static long DecodedSize(BodyPartBasic part) =>
+        string.Equals(part.ContentTransferEncoding, "base64", StringComparison.OrdinalIgnoreCase)
+            ? (long)part.Octets * 3 / 4
+            : part.Octets;
+
+    // Downloads one attachment part into the attachment cache (through a temporary file, so a
+    // big one is never held in memory) and fills in the stored attachment's path and real size.
+    private async Task SaveServerPartAsync(
+        IMailFolder folder, UniqueId uid, BodyPart part, string accountKey, string folderName, string uidl,
+        StoredMailAttachment stored, CancellationToken cancellationToken)
+    {
+        var entity = await folder.GetBodyPartAsync(uid, part, cancellationToken).ConfigureAwait(false);
+        var temp = Path.GetTempFileName();
+        try
+        {
+            await using (var file = new FileStream(temp, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
+            {
+                if (entity is MimePart { Content: not null } mimePart)
+                    await mimePart.Content.DecodeToAsync(file, cancellationToken).ConfigureAwait(false);
+                file.Position = 0;
+                stored.CachePath = await _syncStore.SaveAttachmentAsync(
+                    accountKey, folderName, uidl, stored.PartSpecifier, stored.FileName, file, cancellationToken)
+                    .ConfigureAwait(false);
+                stored.Size = file.Length;
+            }
+        }
+        finally
+        {
+            try
+            {
+                File.Delete(temp);
+            }
+            catch
+            {
+                // A temp file left behind is cleaned up by the system.
+            }
+        }
+    }
+
+    /// <summary>
+    /// The stored body of a message; an IMAP message listed but not downloaded yet (headers first)
+    /// is downloaded now. Local-only mail and goCORA's Sent copies can't be fetched again.
+    /// </summary>
+    private async Task<StoredMailBody> GetOrFetchBodyAsync(
+        MailAccount account, string accountKey, string folderFullName, uint uid, string uidl,
+        CancellationToken cancellationToken)
+    {
+        var body = await _syncStore.GetBodyAsync(accountKey, folderFullName, uidl, cancellationToken).ConfigureAwait(false);
+        if (body is not null)
+            return body;
+
+        if (!account.IsPop3 && !string.Equals(folderFullName, SentFolderName, StringComparison.OrdinalIgnoreCase)
+            && await GetCachedSummaryForUidAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false)
+                is { IsLocalOnly: false })
+        {
+            using var imap = await ConnectImapAsync(account, cancellationToken).ConfigureAwait(false);
+            var folder = await OpenFolderAsync(imap, folderFullName, FolderAccess.ReadOnly, cancellationToken)
+                .ConfigureAwait(false);
+            await SaveBodyAsync(folder, accountKey, folderFullName, new UniqueId(uid), cancellationToken).ConfigureAwait(false);
+            await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            body = await _syncStore.GetBodyAsync(accountKey, folderFullName, uidl, cancellationToken).ConfigureAwait(false);
+            if (body is not null)
+                return body;
+        }
+
+        throw await BodyMissingAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Streams an attachment to <paramref name="destination"/>; one that wasn't saved with the
+    /// message (bigger than 5 MB) is downloaded from the server first and kept.
+    /// </summary>
+    private async Task CopyAttachmentAsync(
+        MailAccount account, string accountKey, string folderFullName, uint uid, string uidl,
+        string partSpecifier, Stream destination, CancellationToken cancellationToken)
+    {
+        var body = await GetOrFetchBodyAsync(account, accountKey, folderFullName, uid, uidl, cancellationToken)
+            .ConfigureAwait(false);
+        var attachment = body.Attachments.FirstOrDefault(a => a.PartSpecifier == partSpecifier);
+        if (attachment is null)
+            return;
+
+        if (string.IsNullOrEmpty(attachment.CachePath) && !string.IsNullOrEmpty(attachment.ServerPart))
+        {
+            using var imap = await ConnectImapAsync(account, cancellationToken).ConfigureAwait(false);
+            var folder = await OpenFolderAsync(imap, folderFullName, FolderAccess.ReadOnly, cancellationToken)
+                .ConfigureAwait(false);
+            var info = (await folder.FetchAsync(new[] { new UniqueId(uid) },
+                    MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure, cancellationToken).ConfigureAwait(false))
+                .FirstOrDefault()
+                ?? throw new MessageNoLongerOnServerException();
+            var part = info.BodyParts.FirstOrDefault(p => p.PartSpecifier == attachment.ServerPart)
+                ?? throw new InvalidOperationException("The attachment is no longer on the server.");
+            await SaveServerPartAsync(folder, info.UniqueId, part, accountKey, folderFullName, uidl, attachment, cancellationToken)
+                .ConfigureAwait(false);
+            await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            await _syncStore.UpsertBodyAsync(accountKey, folderFullName, uidl, body, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrEmpty(attachment.CachePath))
+            return;
+        await using var source = _syncStore.OpenAttachment(attachment.CachePath);
+        await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// IMAP counterpart to the POP3 sync above: connects to the server, diffs the folder's
     /// current UID list against what is already cached locally (using the IMAP UID as the
-    /// stable identifier, analogous to a POP3 UIDL), downloads full messages only for new
-    /// (or not-yet-fully-cached) ones, and upserts them into the local store so the rest of
-    /// the app can read, list, and delete IMAP mail entirely from the local db.
+    /// stable identifier, analogous to a POP3 UIDL), lists the new ones (headers only), and
+    /// starts saving their full copies in the background (see <see cref="StartBodyFill"/>).
     /// </summary>
-    /// <summary>Messages still only on the server after a sync that needed <paramref name="needingFetch"/> and downloaded at most <paramref name="fetching"/> of them.</summary>
-    internal static int ServerOnlyAfterSync(int needingFetch, int fetching) => Math.Max(0, needingFetch - fetching);
 
     private async Task<bool> SyncImapFolderAsync(
         MailAccount account, string folderFullName, CancellationToken cancellationToken)
@@ -1034,8 +1438,6 @@ public class MailKitEmailService : IEmailService
 
         var knownUidls = await _syncStore.GetKnownUidlsAsync(accountKey, imapFolderName, cancellationToken)
             .ConfigureAwait(false);
-        var missingBodyUidls = await _syncStore.GetUidlsMissingBodyAsync(accountKey, imapFolderName, cancellationToken)
-            .ConfigureAwait(false);
 
         // Batch-fetch flags for every message currently on the server in one round-trip.
         // This is cheap (no bodies) and lets us both seed the read state for newly-cached
@@ -1050,108 +1452,38 @@ public class MailKitEmailService : IEmailService
                 flagsByUid[item.UniqueId] = item.Flags ?? MessageFlags.None;
         }
 
-        // Downloading the full body + attachments for every uncached message in a large,
-        // real-world IMAP mailbox in one pass can take an extremely long time (or appear to
-        // hang) on first sync. Cap each sync call to the newest N uncached messages; any
-        // remainder stays "unknown"/"missing body" and is picked up by later sync calls
-        // (e.g. the next pull-to-refresh or folder revisit), giving a fast, incremental fill.
-        const int maxMessagesPerSync = 50;
-        var uidsNeedingFetch = serverUids
-            .Where(u =>
-            {
-                var uidl = u.Id.ToString();
-                return !knownUidls.Contains(uidl) || missingBodyUidls.Contains(uidl);
-            })
+        // Headers first (claude/design-imap-headers-first.md, Joe 2026-11-27): a sync only lists
+        // messages (envelope, flags, structure), newest first, so the list shows in seconds even
+        // for a big mailbox. Full copies are saved afterwards in the background (StartBodyFill),
+        // or straight away when a message is opened (GetOrFetchBodyAsync). Each sync lists at
+        // most MaxHeadersPerSync new messages (everything with Keep all mail); "Load more" lists
+        // the next ones (GetServerOnlyCount).
+        var headerLimit = KeepsAllMail(account) ? int.MaxValue : MaxHeadersPerSync;
+        var uidsNeedingHeaders = serverUids
+            .Where(u => !knownUidls.Contains(u.Id.ToString()))
             .ToList();
-        var uidsToFetch = uidsNeedingFetch
+        var uidsToList = uidsNeedingHeaders
             .OrderByDescending(u => u.Id)
-            .Take(maxMessagesPerSync)
+            .Take(headerLimit)
             .ToList();
         // What stays on the server only after this run: "Load more" offers it (GetServerOnlyCount).
-        _serverOnlyCounts[$"{accountKey}|{imapFolderName}"] = ServerOnlyAfterSync(uidsNeedingFetch.Count, uidsToFetch.Count);
+        _serverOnlyCounts[$"{accountKey}|{imapFolderName}"] = ServerOnlyAfterSync(uidsNeedingHeaders.Count, uidsToList.Count);
 
         var newSummaries = new List<StoredMailSummary>();
-        if (uidsToFetch.Count > 0)
+        foreach (var chunk in uidsToList.Chunk(HeaderChunkSize))
         {
-            foreach (var uniqueId in uidsToFetch)
-            {
-                var uidl = uniqueId.Id.ToString();
-                var isRead = flagsByUid.TryGetValue(uniqueId, out var flags) && flags.HasFlag(MessageFlags.Seen);
-
-                // Fetch the full message so the local db can fully serve reads afterwards
-                // without reconnecting to the server.
-                MimeMessage mime;
-                try
-                {
-                    mime = await folder.GetMessageAsync(uniqueId, cancellationToken).ConfigureAwait(false);
-                }
-                catch (MessageNotFoundException)
-                {
-                    // The message was listed a moment ago but is gone now: moved or deleted in the
-                    // meantime. Gmail in particular can still list a message on a new connection
-                    // just after it was moved out (e.g. by auto-junk). Skip it instead of failing
-                    // the whole sync; if it really is still here, the next sync picks it up.
-                    System.Diagnostics.Debug.WriteLine($"[Sync] {imapFolderName}: UID {uniqueId.Id} disappeared before it could be fetched; skipped");
-                    continue;
-                }
-                var uid = uniqueId.Id;
-
-                var attachments = mime.Attachments.OfType<MimePart>().ToList();
-                var storedAttachments = new List<StoredMailAttachment>();
-                for (var a = 0; a < attachments.Count; a++)
-                {
-                    var part = attachments[a];
-                    var partSpecifier = a.ToString();
-                    var fileName = part.FileName ?? "attachment";
-
-                    await using var partStream = new MemoryStream();
-                    // A part without content (malformed mail) is kept as an empty attachment.
-                    if (part.Content is not null)
-                        await part.Content.DecodeToAsync(partStream, cancellationToken).ConfigureAwait(false);
-                    partStream.Position = 0;
-
-                    var cachePath = await _syncStore.SaveAttachmentAsync(
-                        accountKey, imapFolderName, uidl, partSpecifier, fileName, partStream, cancellationToken)
-                        .ConfigureAwait(false);
-
-                    storedAttachments.Add(new StoredMailAttachment
-                    {
-                        PartSpecifier = partSpecifier,
-                        FileName = fileName,
-                        ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
-                        Size = partStream.Length,
-                        CachePath = cachePath,
-                    });
-                }
-
-                newSummaries.Add(new StoredMailSummary
-                {
-                    Uidl = uidl,
-                    Uid = uid,
-                    From = mime.From?.ToString() ?? string.Empty,
-                    To = mime.To?.ToString() ?? string.Empty,
-                    Subject = mime.Subject ?? string.Empty,
-                    Date = mime.Date,
-                    IsRead = isRead,
-                    HasAttachments = storedAttachments.Count > 0,
-                    MessageId = mime.MessageId ?? string.Empty,
-                    InReplyTo = mime.InReplyTo ?? string.Empty,
-                    References = FormatReferences(mime),
-                });
-
-                await _syncStore.UpsertBodyAsync(accountKey, imapFolderName, uidl, new StoredMailBody
-                {
-                    To = mime.To?.ToString() ?? string.Empty,
-                    TextBody = mime.TextBody,
-                    HtmlBody = mime.HtmlBody,
-                    Attachments = storedAttachments,
-                }, cancellationToken).ConfigureAwait(false);
-            }
+            var items = await folder.FetchAsync(chunk, HeaderItems, cancellationToken).ConfigureAwait(false);
+            var batch = items
+                .Where(item => item.Envelope is not null)
+                .Select(item => SummaryFromHeaders(item,
+                    flagsByUid.TryGetValue(item.UniqueId, out var flags) ? flags : item.Flags ?? MessageFlags.None))
+                .ToList();
+            if (batch.Count == 0)
+                continue;
+            // Stored chunk by chunk, so a big first listing is usable even if the connection drops.
+            await _syncStore.UpsertAsync(accountKey, imapFolderName, batch, cancellationToken).ConfigureAwait(false);
+            newSummaries.AddRange(batch);
         }
-
-        if (newSummaries.Count > 0)
-            await _syncStore.UpsertAsync(accountKey, imapFolderName, newSummaries, cancellationToken)
-                .ConfigureAwait(false);
 
         // Auto-route newly-synced mail from blacklisted senders/domains to the server's junk folder.
         await AutoJunkBlacklistedImapAsync(imap, folder, accountKey, imapFolderName, newSummaries, cancellationToken)
@@ -1207,6 +1539,9 @@ public class MailKitEmailService : IEmailService
         if (imapChanged)
             OnFoldersChanged();
 
+        // Save the full copies (newest 500, or everything with Keep all mail) in the background.
+        StartBodyFill(account, imapFolderName);
+
         return imapChanged;
     }
 
@@ -1229,9 +1564,9 @@ public class MailKitEmailService : IEmailService
             .ConfigureAwait(false)
             ?? throw new InvalidOperationException("Message not found in local cache.");
 
-        var body = await _syncStore.GetBodyAsync(accountKey, folderFullName, uidl, cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw await BodyMissingAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false);
+        // Headers first: an IMAP message not saved yet is downloaded now.
+        var body = await GetOrFetchBodyAsync(account, accountKey, folderFullName, uid, uidl, cancellationToken)
+            .ConfigureAwait(false);
 
         // Persist the read state locally so it survives a reload of the mailbox list
         // (which rebuilds from the local cache), and for IMAP also mark the message Seen
@@ -1358,9 +1693,9 @@ public class MailKitEmailService : IEmailService
             .ConfigureAwait(false)
             ?? throw new InvalidOperationException("Message not found in local cache.");
 
-        var body = await _syncStore.GetBodyAsync(accountKey, folderFullName, uidl, cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw await BodyMissingAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false);
+        // Headers first: an IMAP message not saved yet is downloaded now.
+        var body = await GetOrFetchBodyAsync(account, accountKey, folderFullName, uid, uidl, cancellationToken)
+            .ConfigureAwait(false);
 
         // Persist the read state locally so it survives a reload of the mailbox list
         // (which rebuilds from the local cache), and for IMAP also mark the message Seen
@@ -1371,7 +1706,9 @@ public class MailKitEmailService : IEmailService
         var summary = await GetCachedSummaryForUidAsync(accountKey, folderFullName, uid, cancellationToken)
             .ConfigureAwait(false);
         var msg = BuildMessageFromCache(uid, folderFullName, summary, body);
-        return new CachedMessageSession(msg, _syncStore);
+        // An attachment over 5 MB isn't saved with the message: fetched from the server when opened.
+        return new CachedMessageSession(msg, _syncStore,
+            (part, destination, ct) => CopyAttachmentAsync(account, accountKey, folderFullName, uid, uidl, part, destination, ct));
     }
 
     /// <summary>
@@ -1515,16 +1852,9 @@ public class MailKitEmailService : IEmailService
             .ConfigureAwait(false)
             ?? throw new InvalidOperationException("Message not found in local cache.");
 
-        var body = await _syncStore.GetBodyAsync(accountKey, folderFullName, uidl, cancellationToken)
-            .ConfigureAwait(false)
-            ?? throw await BodyMissingAsync(accountKey, folderFullName, uid, cancellationToken).ConfigureAwait(false);
-
-        var attachment = body.Attachments.FirstOrDefault(a => a.PartSpecifier == partSpecifier);
-        if (attachment is not null)
-        {
-            await using var source = _syncStore.OpenAttachment(attachment.CachePath);
-            await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);
-        }
+        // A message or attachment not saved yet (headers first, attachments over 5 MB) is downloaded now.
+        await CopyAttachmentAsync(account, accountKey, folderFullName, uid, uidl, partSpecifier, destination, cancellationToken)
+            .ConfigureAwait(false);
     }
 
 
@@ -2927,11 +3257,15 @@ public class MailKitEmailService : IEmailService
     private sealed class CachedMessageSession : IMessageSession
     {
         private readonly IMailSyncStore _syncStore;
+        private readonly Func<string, Stream, CancellationToken, Task>? _fetchFromServer;
 
-        public CachedMessageSession(EmailMessage message, IMailSyncStore syncStore)
+        public CachedMessageSession(
+            EmailMessage message, IMailSyncStore syncStore,
+            Func<string, Stream, CancellationToken, Task>? fetchFromServer = null)
         {
             Message = message;
             _syncStore = syncStore;
+            _fetchFromServer = fetchFromServer;
         }
 
         public EmailMessage Message { get; }
@@ -2940,8 +3274,15 @@ public class MailKitEmailService : IEmailService
             string partSpecifier, Stream destination, CancellationToken cancellationToken = default)
         {
             var attachment = Message.Attachments.FirstOrDefault(a => a.PartSpecifier == partSpecifier);
-            if (attachment is null || string.IsNullOrEmpty(attachment.CachePath))
+            if (attachment is null)
                 return;
+            if (string.IsNullOrEmpty(attachment.CachePath))
+            {
+                // IMAP attachment over 5 MB: not saved with the message (claude/design-imap-headers-first.md).
+                if (_fetchFromServer is not null)
+                    await _fetchFromServer(partSpecifier, destination, cancellationToken).ConfigureAwait(false);
+                return;
+            }
 
             await using var source = _syncStore.OpenAttachment(attachment.CachePath);
             await source.CopyToAsync(destination, cancellationToken).ConfigureAwait(false);

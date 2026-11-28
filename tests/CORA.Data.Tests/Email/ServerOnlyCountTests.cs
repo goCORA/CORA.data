@@ -4,7 +4,7 @@ namespace CORA.Data.Tests.Email;
 
 /// <summary>
 /// "Load more" fetches older IMAP mail from the server once everything cached is shown; it relies
-/// on how many messages a sync leaves on the server (a sync downloads at most 50, newest first).
+/// on how many messages a sync leaves on the server (a sync lists at most 500, newest first; MaxHeadersPerSync).
 /// </summary>
 public class ServerOnlyCountTests
 {

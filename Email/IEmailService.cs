@@ -29,6 +29,19 @@ public interface IEmailService
     /// <summary>An account was added to or removed from <see cref="Accounts"/>. May be raised on any thread.</summary>
     event EventHandler? AccountsChanged;
 
+    /// <summary>
+    /// IMAP: how far the background saving of a folder's full copies has got (headers first,
+    /// claude/design-imap-headers-first.md). Raised on a background thread; Saved == Total when done.
+    /// </summary>
+    event EventHandler<MailDownloadStatus>? MailDownloadProgress;
+
+    /// <summary>
+    /// Set by the app: for an account key (lower-case address), whether this device keeps all of
+    /// that account's mail now (Keep all mail on this device, and on phones only on Wi-Fi). Null or
+    /// false: the newest 500 messages per folder are saved in full, older ones when opened.
+    /// </summary>
+    Func<string, bool>? KeepAllMailLookup { get; set; }
+
     /// <summary>The account currently active, or null.</summary>
     MailAccount? CurrentAccount { get; }
 
@@ -275,4 +288,10 @@ public interface IEmailService
     /// Works on any account, not only the current one.
     /// </summary>
     Task<string?> FindVerificationCodeAsync(MailAccount account, DateTimeOffset sentAfter, CancellationToken cancellationToken = default);
+}
+
+/// <summary>Background saving of an IMAP folder's messages: <paramref name="Saved"/> of <paramref name="Total"/>.</summary>
+public sealed record MailDownloadStatus(string AccountKey, string Folder, int Saved, int Total)
+{
+    public bool IsDone => Saved >= Total;
 }

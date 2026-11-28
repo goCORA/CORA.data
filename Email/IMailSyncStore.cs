@@ -85,7 +85,15 @@ public sealed class StoredMailAttachment
     public string FileName { get; set; } = string.Empty;
     public string ContentType { get; set; } = "application/octet-stream";
     public long Size { get; set; }
+
+    /// <summary>
+    /// Empty when the attachment isn't on this device yet: an IMAP attachment over 5 MB in a big
+    /// message is fetched when opened (claude/design-imap-headers-first.md).
+    /// </summary>
     public string CachePath { get; set; } = string.Empty;
+
+    /// <summary>IMAP body part specifier (e.g. "2.1") of an attachment not saved yet; empty otherwise.</summary>
+    public string ServerPart { get; set; } = string.Empty;
 }
 
 /// <summary>What an export of local-only mail wrote: the attachments are relative to the attachments folder.</summary>
