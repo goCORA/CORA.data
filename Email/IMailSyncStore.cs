@@ -180,8 +180,9 @@ public interface IMailSyncStore
             .Skip(skip).Take(take).ToList();
 
     /// <summary>
-    /// Deletes message files that no saved message points to any more (claude/design-mail-body-files.md,
-    /// step 3), for example after goCORA closed between writing a file and saving its row. Files
+    /// Deletes message files and encrypted attachment files that no saved message points to any more
+    /// (claude/design-mail-body-files.md, step 3), for example after goCORA closed between writing a
+    /// file and saving its row. Only files goCORA named itself are looked at. Files
     /// written in the last 10 minutes are left alone (a save may be under way). Calls
     /// <paramref name="waitForQuiet"/> every few hundred files, so it can wait while the user
     /// touches the screen. Returns how many files were deleted.

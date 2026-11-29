@@ -487,6 +487,40 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task Sweep_DeletesLeftOverAttachmentFiles_AndRemovingAnAccountDeletesItsAttachments()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+        var saved = await mail.SaveAttachmentAsync("a@x.com", "INBOX", "1", "0", "f.txt", new MemoryStream([1, 2, 3]));
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody
+        {
+            Attachments = [new StoredMailAttachment { PartSpecifier = "0", FileName = "f.txt", Size = 3, CachePath = saved }],
+        });
+        var root = Path.Combine(_dir, StoreFiles.AttachmentsDirectory);
+        Directory.CreateDirectory(Path.Combine(root, "ab"));
+        var orphan = Path.Combine(root, "ab", "ab" + new string('0', 30) + ".cora");
+        var young = Path.Combine(root, "ab", "ab" + new string('1', 30) + ".cora");
+        var notOurs = Path.Combine(root, "ab", "notes.cora");                 // a name goCORA doesn't make
+        Directory.CreateDirectory(Path.Combine(root, "other"));
+        var elsewhere = Path.Combine(root, "other", "ab" + new string('2', 30) + ".cora");
+        foreach (var path in new[] { orphan, young, notOurs, elsewhere })
+            File.WriteAllBytes(path, [1, 2, 3]);
+        foreach (var path in new[] { orphan, notOurs, elsewhere, saved })
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddHours(-1));
+
+        Assert.Equal(1, await mail.SweepOrphanBodyFilesAsync());
+
+        Assert.False(File.Exists(orphan));
+        Assert.True(File.Exists(young));      // may be a save under way
+        Assert.True(File.Exists(notOurs));
+        Assert.True(File.Exists(elsewhere));
+        Assert.True(File.Exists(saved));       // a message points to it
+
+        await mail.DeleteAccountDataAsync("a@x.com");
+        Assert.False(File.Exists(saved));
+    }
+
+    [Fact]
     public async Task BodyInOwnFile_WhenTheFileIsGone_CountsAsNotSaved()
     {
         var mail = (await OpenAsync()).MailSync;

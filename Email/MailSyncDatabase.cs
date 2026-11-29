@@ -1043,41 +1043,85 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
 
     public async Task<int> SweepOrphanBodyFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
     {
-        if (!Directory.Exists(_bodiesRoot))
-            return 0;
-
-        // The names the rows point to (rows hold no text any more, so this read is small).
-        var referenced = await Task.Run(() => _bodies.Find(b => b.BodyFile != null)
-            .Select(b => b.BodyFile!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase), cancellationToken).ConfigureAwait(false);
+        // The names the rows point to (rows hold no text any more, so this read is small): message
+        // files, and encrypted attachments (their random name, wherever the saved path pointed).
+        var (bodyNames, attachmentNames) = await Task.Run(() =>
+        {
+            var bodies = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var attachments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var doc in _bodies.FindAll())
+            {
+                if (doc.BodyFile is { } bodyFile)
+                    bodies.Add(bodyFile);
+                foreach (var attachment in doc.Attachments)
+                {
+                    if (!string.IsNullOrEmpty(attachment.CachePath) && IsEncryptedAttachment(attachment.CachePath))
+                        attachments.Add(Path.GetFileNameWithoutExtension(attachment.CachePath.Replace('\\', '/').Split('/')[^1]));
+                }
+            }
+            return (bodies, attachments);
+        }, cancellationToken).ConfigureAwait(false);
 
         return await Task.Run(async () =>
         {
-            var deleted = 0;
             var seen = 0;
             var tooYoung = DateTime.UtcNow - OrphanMinimumAge;
-            foreach (var path in Directory.EnumerateFiles(_bodiesRoot, "*.cora", SearchOption.AllDirectories))
+
+            async Task<(int Files, int Deleted)> SweepAsync(IEnumerable<string> files, HashSet<string> referenced)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (++seen % 200 == 0 && waitForQuiet is not null)
-                    await waitForQuiet().ConfigureAwait(false);
-                if (referenced.Contains(Path.GetFileNameWithoutExtension(path)))
-                    continue;
-                try
+                var (count, deleted) = (0, 0);
+                foreach (var path in files)
                 {
-                    if (File.GetLastWriteTimeUtc(path) > tooYoung)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    count++;
+                    if (++seen % 200 == 0 && waitForQuiet is not null)
+                        await waitForQuiet().ConfigureAwait(false);
+                    if (referenced.Contains(Path.GetFileNameWithoutExtension(path)))
                         continue;
-                    File.Delete(path);
-                    deleted++;
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(path) > tooYoung)
+                            continue;   // a file is written before its row: a save may be under way
+                        File.Delete(path);
+                        deleted++;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Tried again next time.
+                    }
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Tried again next time.
-                }
+                return (count, deleted);
             }
-            System.Diagnostics.Debug.WriteLine($"[MailSync] message file sweep: {seen} files, {deleted} left over and deleted");
-            return deleted;
+
+            var bodies = await SweepAsync(
+                Directory.Exists(_bodiesRoot) ? Directory.EnumerateFiles(_bodiesRoot, "*.cora", SearchOption.AllDirectories) : [],
+                bodyNames).ConfigureAwait(false);
+            var attachments = await SweepAsync(EncryptedAttachmentFiles(), attachmentNames).ConfigureAwait(false);
+            System.Diagnostics.Debug.WriteLine(
+                $"[MailSync] message file sweep: {bodies.Files} files, {bodies.Deleted} left over and deleted; " +
+                $"attachments: {attachments.Files} files, {attachments.Deleted} left over and deleted");
+            return bodies.Deleted + attachments.Deleted;
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Only the files goCORA names itself (NewEncryptedAttachmentPath: <2 hex>/<32 hex>.cora right
+    // under the attachments folder), never anything else in that folder.
+    private IEnumerable<string> EncryptedAttachmentFiles()
+    {
+        if (!Directory.Exists(_attachmentsRoot))
+            yield break;
+        foreach (var dir in Directory.EnumerateDirectories(_attachmentsRoot))
+        {
+            var prefix = Path.GetFileName(dir);
+            if (prefix.Length != 2 || !prefix.All(Uri.IsHexDigit))
+                continue;
+            foreach (var file in Directory.EnumerateFiles(dir, "*" + EncryptedAttachmentExtension))
+            {
+                var name = Path.GetFileNameWithoutExtension(file);
+                if (name.Length == 32 && name.All(Uri.IsHexDigit) && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    yield return file;
+            }
+        }
     }
 
     private void DeleteBodyFile(string bodyFile)
@@ -1625,12 +1669,30 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             if (accountKey.Length == 0)
                 return;
 
-            var bodyFiles = _bodies.Find(b => b.AccountKey == accountKey && b.BodyFile != null)
-                .Select(b => b.BodyFile!).ToList();
+            var accountBodies = _bodies.Find(b => b.AccountKey == accountKey).ToList();
+            var bodyFiles = accountBodies.Where(b => b.BodyFile != null).Select(b => b.BodyFile!).ToList();
+            // Encrypted attachments sit in the shared <2 hex> folders, not the account's own folder.
+            var attachmentFiles = accountBodies
+                .SelectMany(b => b.Attachments)
+                .Select(a => a.CachePath)
+                .Where(p => !string.IsNullOrEmpty(p) && IsEncryptedAttachment(p))
+                .Select(ResolveCachePath)
+                .ToList();
             _summaries.DeleteMany(s => s.AccountKey == accountKey);
             _bodies.DeleteMany(b => b.AccountKey == accountKey);
             foreach (var bodyFile in bodyFiles)
                 DeleteBodyFile(bodyFile);
+            foreach (var path in attachmentFiles)
+            {
+                try
+                {
+                    EncryptedBlobFile.Delete(path);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Left for the orphan sweep.
+                }
+            }
             _deletedUidls.DeleteMany(d => d.AccountKey == accountKey);
             _folders.DeleteMany(f => f.AccountKey == accountKey);
             _customFolders.DeleteMany(f => f.AccountKey == accountKey);
