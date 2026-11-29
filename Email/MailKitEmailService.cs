@@ -191,16 +191,9 @@ public class MailKitEmailService : IEmailService
 
     public Task<int> MoveSavedMailIntoFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
     {
-        // IMAP accounts on this device now; POP3 mail and device-only folders stay in the database
-        // until backups carry the files (design step 6).
-        var imapAccounts = _accounts.ToList()
-            .Where(a => !a.IsPop3)
-            .Select(AccountKey)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return _syncStore.MoveBodiesIntoFilesAsync(
-            (accountKey, folder) => imapAccounts.Contains(accountKey) && !IsLocalFolderName(folder),
-            waitForQuiet,
-            cancellationToken);
+        // All saved mail (design step 6): backups carry the text either way — the per-account and
+        // online backups put it in their exported mail file, the full backup takes mail_bodies along.
+        return _syncStore.MoveBodiesIntoFilesAsync((_, _) => true, waitForQuiet, cancellationToken);
     }
 
     public async Task ChangePasswordAsync(MailAccount account, string newPassword, CancellationToken cancellationToken = default)
@@ -1094,7 +1087,7 @@ public class MailKitEmailService : IEmailService
                 TextBody = mime.TextBody,
                 HtmlBody = mime.HtmlBody,
                 Attachments = storedAttachments,
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken, inOwnFile: true).ConfigureAwait(false);   // design step 6: backups carry it
         }
 
         if (newSummaries.Count > 0)
@@ -3051,7 +3044,7 @@ public class MailKitEmailService : IEmailService
                     : null,
                 To = message.To,
                 Attachments = storedAttachments,
-            }, cancellationToken).ConfigureAwait(false);
+            }, cancellationToken, inOwnFile: true).ConfigureAwait(false);   // design step 6: backups carry it
         }
         catch
         {

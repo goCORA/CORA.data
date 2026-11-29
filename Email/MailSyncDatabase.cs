@@ -1003,8 +1003,6 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 {
                     if (!isServerMail(doc.AccountKey, doc.FolderName))
                         continue;
-                    if (_summaries.FindById(doc.Id) is { IsLocalOnly: true })
-                        continue;
                     var textZ = doc.TextBodyZ ?? PackText(doc.TextBody);
                     var htmlZ = doc.HtmlBodyZ ?? PackText(doc.HtmlBody);
                     if (textZ is null && htmlZ is null)
@@ -1414,6 +1412,12 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                     {
                         foreach (var attachment in body.Attachments)
                             attachment.CachePath = RestoreAttachment(attachment.CachePath, pendingAttachmentsDirectory);
+                        // The archive holds the text in the row; here it goes into its own file (step 6).
+                        body.BodyFile = null;
+                        var textZ = body.TextBodyZ ?? PackText(body.TextBody);
+                        var htmlZ = body.HtmlBodyZ ?? PackText(body.HtmlBody);
+                        if (textZ is not null || htmlZ is not null)
+                            WriteBodyFile(body, textZ, htmlZ);
                         _bodies.Upsert(body);
                     }
                     added++;

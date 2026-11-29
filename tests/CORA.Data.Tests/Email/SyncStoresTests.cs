@@ -365,6 +365,12 @@ public class SyncStoresTests : IDisposable
 
         Assert.Equal(0, await mail.MoveBodiesIntoFilesAsync((account, folder) => account == "a@x.com" && folder != "Sent"));   // nothing left to move
 
+        // Step 6: the Sent copy and the POP3 mail move too, and still open.
+        Assert.Equal(2, await mail.MoveBodiesIntoFilesAsync((_, _) => true));
+        Assert.Equal(122, BodyFiles().Length);
+        Assert.Equal("sent copy", (await mail.GetBodyAsync("a@x.com", "Sent", "s1"))?.TextBody);
+        Assert.Equal("pop mail", (await mail.GetBodyAsync("pop@x.com", "INBOX", "p1"))?.TextBody);
+
         // Reopened (and compacted at that start): everything still opens.
         var reopened = (await OpenAsync()).MailSync;
         Assert.Equal("imap 99", (await reopened.GetBodyAsync("a@x.com", "INBOX", "99"))?.TextBody);

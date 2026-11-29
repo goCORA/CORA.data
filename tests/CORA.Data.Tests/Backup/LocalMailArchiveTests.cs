@@ -156,6 +156,39 @@ public class LocalMailArchiveTests : IDisposable
     }
 
     [Fact]
+    public async Task MessageTextInItsOwnFile_TravelsInTheArchive_AndLandsInAFileAgain()
+    {
+        var (a, b) = (Device("a"), Device("b"));
+        var (from, to) = (Open(a), Open(b));
+        await from.UpsertAsync(Pop, "Inbox", [Mail("p1", 1)]);
+        await from.UpsertBodyAsync(Pop, "Inbox", "p1", new StoredMailBody { TextBody = "pop text" }, inOwnFile: true);
+
+        Assert.Equal(1, await Move(from, to, b));
+
+        Assert.Equal("pop text", (await to.GetBodyAsync(Pop, "Inbox", "p1"))?.TextBody);
+        Assert.Single(Directory.GetFiles(Path.Combine(b, StoreFiles.BodiesDirectory), "*.cora", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task FullBackup_TakesTheMessageFilesAlong()
+    {
+        var (a, b) = (Device("a"), Device("b"));
+        var from = Open(a);
+        await from.UpsertAsync(Imap, "INBOX", [Mail("i1", 1)]);
+        await from.UpsertBodyAsync(Imap, "INBOX", "i1", new StoredMailBody { TextBody = "imap text" }, inOwnFile: true);
+        _open.Remove(from);
+        from.Dispose();   // flushed, like the app before a backup
+
+        using var zip = new MemoryStream();
+        new DatabaseBackupService(new TempAppData(a), new Storage()).CreateBackupArchive(zip);
+        zip.Position = 0;
+        new DatabaseBackupService(new TempAppData(b), new Storage()).RestoreBackupArchive(zip);
+
+        var to = Open(b);
+        Assert.Equal("imap text", (await to.GetBodyAsync(Imap, "INBOX", "i1"))?.TextBody);
+    }
+
+    [Fact]
     public async Task Attachments_TravelThroughTheArchive_ToTheNewDevicesFolder()
     {
         var (a, b) = (Device("a"), Device("b"));

@@ -154,6 +154,8 @@ public sealed class DatabaseBackupService
         }
 
         AddDirectory(zip, baseDir, AttachmentsDirectoryName);
+        // The whole mail file points to the message text in its own files (claude/design-mail-body-files.md, step 6).
+        AddDirectory(zip, baseDir, StoreFiles.BodiesDirectory);
         AddDirectory(zip, baseDir, ContactPhotosDirectoryName);
     }
 
@@ -286,7 +288,7 @@ public sealed class DatabaseBackupService
 
             // Mail attachments come back with the mailboxes, contact photos with the contacts;
             // everything else must be an allowed top-level database file.
-            if (IsIn(name, AttachmentsDirectoryName))
+            if (IsIn(name, AttachmentsDirectoryName) || IsIn(name, StoreFiles.BodiesDirectory))
             {
                 if (!restoreMailboxes)
                     continue;

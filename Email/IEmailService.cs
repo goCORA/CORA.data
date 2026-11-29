@@ -96,8 +96,8 @@ public interface IEmailService
         throw new NotSupportedException();
 
     /// <summary>
-    /// Moves saved text of mail that is also on the server (IMAP, not goCORA's own Sent or "From
-    /// POP3") out of the database into its own encrypted files (claude/design-mail-body-files.md, step 4).
+    /// Moves saved message text out of the database into its own encrypted files
+    /// (claude/design-mail-body-files.md, steps 4 and 6: IMAP first, then all mail).
     /// </summary>
     Task<int> MoveSavedMailIntoFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
         Task.FromResult(0);

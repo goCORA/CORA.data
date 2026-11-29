@@ -282,9 +282,8 @@ public interface IMailSyncStore
     /// during sync so later reads never need the server.
     /// </summary>
     /// <param name="inOwnFile">
-    /// The text goes into its own encrypted file instead of the database (claude/design-mail-body-files.md):
-    /// for mail that is also on the server. Mail only on this device (POP3, goCORA's own Sent copies)
-    /// stays in the database until backups carry the files.
+    /// The text goes into its own encrypted file instead of the database (claude/design-mail-body-files.md).
+    /// goCORA saves all mail this way (step 6); false keeps the text in the row (older rows, tests).
     /// </param>
     Task UpsertBodyAsync(
         string accountKey, string folderFullName, string uidl, StoredMailBody body,
