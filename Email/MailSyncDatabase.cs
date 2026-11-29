@@ -1086,9 +1086,61 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         }
     }
 
+    /// <summary>
+    /// Attachments up to this size are saved encrypted (claude/design-mail-body-files.md, step 5;
+    /// Joe 2026-11-28: 50 MB). The whole attachment is in memory once while it's encrypted or read.
+    /// Bigger ones stay plain files as before (an IMAP one isn't saved at all: it's streamed from
+    /// the server each time it's opened).
+    /// </summary>
+    public const long MaxEncryptedAttachmentBytes = 50L * 1024 * 1024;
+
     public async Task<string> SaveAttachmentAsync(
         string accountKey, string folderFullName, string uidl, string partSpecifier, string fileName,
         Stream content, CancellationToken cancellationToken = default)
+    {
+        // Encrypted, under a random name that says nothing about the message (step 5).
+        if (!content.CanSeek || content.Length - content.Position <= MaxEncryptedAttachmentBytes)
+        {
+            using var buffer = new MemoryStream();
+            await content.CopyToAsync(buffer, cancellationToken).ConfigureAwait(false);
+            if (buffer.Length <= MaxEncryptedAttachmentBytes)
+            {
+                var bytes = buffer.ToArray();
+                try
+                {
+                    var encryptedPath = NewEncryptedAttachmentPath();
+                    await Task.Run(() => EncryptedBlobFile.Write(encryptedPath, bytes), cancellationToken).ConfigureAwait(false);
+                    return encryptedPath;
+                }
+                finally
+                {
+                    Cora.Wipe(bytes);
+                }
+            }
+            // Not seekable and over the limit after all: saved plain from what was read.
+            buffer.Position = 0;
+            content = buffer;
+            return await SavePlainAttachmentAsync(accountKey, folderFullName, uidl, partSpecifier, fileName, content, cancellationToken)
+                .ConfigureAwait(false);
+        }
+        return await SavePlainAttachmentAsync(accountKey, folderFullName, uidl, partSpecifier, fileName, content, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private string NewEncryptedAttachmentPath()
+    {
+        var name = Guid.NewGuid().ToString("N");
+        return Path.Combine(_attachmentsRoot, name[..2], name + EncryptedAttachmentExtension);
+    }
+
+    private const string EncryptedAttachmentExtension = ".cora";
+
+    private static bool IsEncryptedAttachment(string path) =>
+        path.EndsWith(EncryptedAttachmentExtension, StringComparison.OrdinalIgnoreCase);
+
+    private async Task<string> SavePlainAttachmentAsync(
+        string accountKey, string folderFullName, string uidl, string partSpecifier, string fileName,
+        Stream content, CancellationToken cancellationToken)
     {
         var safeAccount = MakeSafeSegment(accountKey);
         var safeFolder = MakeSafeSegment(folderFullName);
@@ -1135,8 +1187,94 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         return path;
     }
 
-    public Stream OpenAttachment(string cachePath) =>
-        File.OpenRead(ResolveCachePath(cachePath));
+    public Stream OpenAttachment(string cachePath)
+    {
+        var path = ResolveCachePath(cachePath);
+        if (!IsEncryptedAttachment(path))
+            return File.OpenRead(path);
+        // Decrypted into memory (at most MaxEncryptedAttachmentBytes); the caller copies it on.
+        var bytes = EncryptedBlobFile.Read(path)
+            ?? throw new FileNotFoundException("The saved attachment is missing or can't be read.", path);
+        return new MemoryStream(bytes, writable: false);
+    }
+
+    /// <summary>
+    /// Encrypts attachments saved before step 5 (plain files with readable names) into files like
+    /// new ones, 50 messages at a time, waiting while the user touches the screen. Runs until one
+    /// whole pass finds nothing left, then not again (new attachments are saved encrypted).
+    /// Over-limit ones stay plain. Returns how many files were encrypted.
+    /// </summary>
+    public async Task<int> EncryptAttachmentFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
+    {
+        if (ReadMeta(MetaAttachmentsEncrypted))
+            return 0;
+        const int batchSize = 50;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var encrypted = 0;
+        var lastId = string.Empty;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var after = lastId;
+            var (done, last, count) = await Task.Run(() =>
+            {
+                var batch = _bodies.Query()
+                    .Where(Query.GT("_id", after))
+                    .OrderBy(b => b.Id)
+                    .Limit(batchSize)
+                    .ToList();
+                var n = 0;
+                foreach (var doc in batch)
+                {
+                    var changed = false;
+                    var oldFiles = new List<string>();
+                    foreach (var attachment in doc.Attachments)
+                    {
+                        if (string.IsNullOrEmpty(attachment.CachePath) || IsEncryptedAttachment(attachment.CachePath))
+                            continue;
+                        var plain = ResolveCachePath(attachment.CachePath);
+                        if (!File.Exists(plain) || new FileInfo(plain).Length > MaxEncryptedAttachmentBytes)
+                            continue;
+                        var bytes = File.ReadAllBytes(plain);
+                        try
+                        {
+                            var encryptedPath = NewEncryptedAttachmentPath();
+                            EncryptedBlobFile.Write(encryptedPath, bytes);   // the new file first
+                            attachment.CachePath = encryptedPath;
+                        }
+                        finally
+                        {
+                            Cora.Wipe(bytes);
+                        }
+                        oldFiles.Add(plain);
+                        changed = true;
+                        n++;
+                    }
+                    if (!changed)
+                        continue;
+                    _bodies.Update(doc);                                   // then the row
+                    foreach (var old in oldFiles)                          // then the plain copy goes
+                    {
+                        try { File.Delete(old); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                    }
+                }
+                return (n, batch.Count > 0 ? batch[^1].Id : after, batch.Count);
+            }, cancellationToken).ConfigureAwait(false);
+
+            encrypted += done;
+            lastId = last;
+            if (count < batchSize)
+                break;
+            if (waitForQuiet is not null)
+                await waitForQuiet().ConfigureAwait(false);
+        }
+
+        WriteMeta(MetaAttachmentsEncrypted, true);
+        System.Diagnostics.Debug.WriteLine($"[MailSync] encrypted {encrypted} saved attachments in {clock.ElapsedMilliseconds} ms");
+        return encrypted;
+    }
+
+    private const string MetaAttachmentsEncrypted = "AttachmentsEncryptedV1";
 
     /// <summary>
     /// The current location of a cached attachment. Paths are saved in full, but iOS gives the app

@@ -372,6 +372,54 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task Attachment_IsSavedEncrypted_UnderARandomName_AndReadsBack()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        var data = new byte[30_000];
+        new Random(5).NextBytes(data);
+
+        var path = await mail.SaveAttachmentAsync("a@x.com", "INBOX", "1", "2", "secret-report.pdf", new MemoryStream(data));
+
+        Assert.EndsWith(".cora", path);
+        Assert.DoesNotContain("secret", path);
+        Assert.StartsWith(Path.Combine(_dir, StoreFiles.AttachmentsDirectory), path);
+        Assert.NotEqual(data, File.ReadAllBytes(path));
+        using var read = new MemoryStream();
+        using (var opened = mail.OpenAttachment(path))
+            opened.CopyTo(read);
+        Assert.Equal(data, read.ToArray());
+    }
+
+    [Fact]
+    public async Task OldPlainAttachments_AreEncrypted_Once()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        var plainDir = Path.Combine(_dir, StoreFiles.AttachmentsDirectory, "a@x.com", "INBOX", "1");
+        Directory.CreateDirectory(plainDir);
+        var plain = Path.Combine(plainDir, "2_invoice.pdf");
+        var data = new byte[5_000];
+        new Random(6).NextBytes(data);
+        File.WriteAllBytes(plain, data);
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody
+        {
+            TextBody = "see attached",
+            Attachments = [new StoredMailAttachment { PartSpecifier = "2", FileName = "invoice.pdf", Size = data.Length, CachePath = plain }],
+        });
+
+        Assert.Equal(1, await mail.EncryptAttachmentFilesAsync());
+
+        Assert.False(File.Exists(plain));
+        var attachment = Assert.Single((await mail.GetBodyAsync("a@x.com", "INBOX", "1"))!.Attachments);
+        Assert.EndsWith(".cora", attachment.CachePath);
+        using var read = new MemoryStream();
+        using (var opened = mail.OpenAttachment(attachment.CachePath))
+            opened.CopyTo(read);
+        Assert.Equal(data, read.ToArray());
+        Assert.Equal(0, await mail.EncryptAttachmentFilesAsync());   // done once
+    }
+
+    [Fact]
     public async Task Sweep_DeletesOnlyOldFilesNoMessagePointsTo()
     {
         var mail = (await OpenAsync()).MailSync;

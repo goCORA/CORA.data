@@ -303,8 +303,15 @@ public interface IMailSyncStore
         string accountKey, string folderFullName, string uidl, string partSpecifier, string fileName,
         Stream content, CancellationToken cancellationToken = default);
 
-    /// <summary>Opens a previously-saved attachment file for reading.</summary>
+    /// <summary>Opens a previously-saved attachment file for reading (decrypted when it's an encrypted one).</summary>
     Stream OpenAttachment(string cachePath);
+
+    /// <summary>
+    /// Encrypts attachments saved as plain files before they were saved encrypted
+    /// (claude/design-mail-body-files.md, step 5). Returns how many were encrypted.
+    /// </summary>
+    Task<int> EncryptAttachmentFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
 
     /// <summary>
     /// Persists the last-known folder list (name/totals) for an account so it can be

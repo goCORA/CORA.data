@@ -1645,6 +1645,16 @@ public class MailKitEmailService : IEmailService
                 ?? throw new MessageNoLongerOnServerException();
             var part = info.BodyParts.FirstOrDefault(p => p.PartSpecifier == attachment.ServerPart)
                 ?? throw new InvalidOperationException("The attachment is no longer on the server.");
+            // Over the encryption limit (50 MB): not kept on this device; streamed from the server
+            // straight to the caller each time it's opened (claude/design-mail-body-files.md, step 5).
+            if (DecodedSize(part) > MailSyncDatabase.MaxEncryptedAttachmentBytes)
+            {
+                var entity = await folder.GetBodyPartAsync(info.UniqueId, part, cancellationToken).ConfigureAwait(false);
+                if (entity is MimePart { Content: { } content })
+                    await content.DecodeToAsync(destination, cancellationToken).ConfigureAwait(false);
+                await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+                return;
+            }
             await SaveServerPartAsync(folder, info.UniqueId, part, accountKey, folderFullName, uidl, attachment, cancellationToken)
                 .ConfigureAwait(false);
             await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
