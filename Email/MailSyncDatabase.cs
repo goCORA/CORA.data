@@ -975,6 +975,48 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         }
     }
 
+    // Files younger than this are left alone by the sweep: a body file is written before its row.
+    internal static readonly TimeSpan OrphanMinimumAge = TimeSpan.FromMinutes(10);
+
+    public async Task<int> SweepOrphanBodyFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
+    {
+        if (!Directory.Exists(_bodiesRoot))
+            return 0;
+
+        // The names the rows point to (rows hold no text any more, so this read is small).
+        var referenced = await Task.Run(() => _bodies.Find(b => b.BodyFile != null)
+            .Select(b => b.BodyFile!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase), cancellationToken).ConfigureAwait(false);
+
+        return await Task.Run(async () =>
+        {
+            var deleted = 0;
+            var seen = 0;
+            var tooYoung = DateTime.UtcNow - OrphanMinimumAge;
+            foreach (var path in Directory.EnumerateFiles(_bodiesRoot, "*.cora", SearchOption.AllDirectories))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (++seen % 200 == 0 && waitForQuiet is not null)
+                    await waitForQuiet().ConfigureAwait(false);
+                if (referenced.Contains(Path.GetFileNameWithoutExtension(path)))
+                    continue;
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(path) > tooYoung)
+                        continue;
+                    File.Delete(path);
+                    deleted++;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Tried again next time.
+                }
+            }
+            System.Diagnostics.Debug.WriteLine($"[MailSync] message file sweep: {seen} files, {deleted} left over and deleted");
+            return deleted;
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     private void DeleteBodyFile(string bodyFile)
     {
         try

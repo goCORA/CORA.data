@@ -336,6 +336,33 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task Sweep_DeletesOnlyOldFilesNoMessagePointsTo()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody { TextBody = "kept" }, inOwnFile: true);
+        var kept = Assert.Single(BodyFiles());
+        var bodies = Path.Combine(_dir, StoreFiles.BodiesDirectory, "ff");
+        Directory.CreateDirectory(bodies);
+        var orphan = Path.Combine(bodies, "ff00000000000000000000000000orph.cora");
+        var young = Path.Combine(bodies, "ff00000000000000000000000000youn.cora");
+        File.WriteAllBytes(orphan, [1, 2, 3]);
+        File.WriteAllBytes(young, [1, 2, 3]);
+        File.SetLastWriteTimeUtc(orphan, DateTime.UtcNow.AddHours(-1));
+        File.SetLastWriteTimeUtc(kept, DateTime.UtcNow.AddHours(-1));
+        var waits = 0;
+
+        var deleted = await mail.SweepOrphanBodyFilesAsync(() => { waits++; return Task.CompletedTask; });
+
+        Assert.Equal(1, deleted);
+        Assert.False(File.Exists(orphan));
+        Assert.True(File.Exists(young));     // may be a save under way
+        Assert.True(File.Exists(kept));
+        Assert.Equal("kept", (await mail.GetBodyAsync("a@x.com", "INBOX", "1"))?.TextBody);
+        Assert.Equal(0, waits);              // fewer than 200 files
+    }
+
+    [Fact]
     public async Task BodyInOwnFile_WhenTheFileIsGone_CountsAsNotSaved()
     {
         var mail = (await OpenAsync()).MailSync;

@@ -179,6 +179,16 @@ public interface IMailSyncStore
         (await GetCachedSummariesAsync(accountKey, folderFullName, cancellationToken).ConfigureAwait(false))
             .Skip(skip).Take(take).ToList();
 
+    /// <summary>
+    /// Deletes message files that no saved message points to any more (claude/design-mail-body-files.md,
+    /// step 3), for example after goCORA closed between writing a file and saving its row. Files
+    /// written in the last 10 minutes are left alone (a save may be under way). Calls
+    /// <paramref name="waitForQuiet"/> every few hundred files, so it can wait while the user
+    /// touches the screen. Returns how many files were deleted.
+    /// </summary>
+    Task<int> SweepOrphanBodyFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
     /// <summary>How many messages are cached for the given account/folder.</summary>
     async Task<int> CountCachedAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
