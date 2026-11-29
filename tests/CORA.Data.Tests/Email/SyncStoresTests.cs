@@ -273,6 +273,107 @@ public class SyncStoresTests : IDisposable
         Assert.Equal(new[] { "1", "2" }, (await mail.GetKnownUidlsAsync("a@x.com", "Work")).Order());
     }
 
+    private string[] BodyFiles() =>
+        Directory.Exists(Path.Combine(_dir, StoreFiles.BodiesDirectory))
+            ? Directory.GetFiles(Path.Combine(_dir, StoreFiles.BodiesDirectory), "*.cora", SearchOption.AllDirectories)
+            : [];
+
+    [Fact]
+    public async Task BodyInOwnFile_ReadsBack_IsEncrypted_AndSurvivesAReopen()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+        var body = new StoredMailBody { TextBody = "hello secret text", HtmlBody = "<p>secret html</p>", To = "b@x.com" };
+
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", body, inOwnFile: true);
+
+        var file = Assert.Single(BodyFiles());
+        Assert.DoesNotContain("secret", System.Text.Encoding.Latin1.GetString(File.ReadAllBytes(file)));
+        var read = await mail.GetBodyAsync("a@x.com", "INBOX", "1");
+        Assert.Equal("hello secret text", read?.TextBody);
+        Assert.Equal("<p>secret html</p>", read?.HtmlBody);
+        Assert.Equal("b@x.com", read?.To);
+        Assert.Empty(await mail.GetUidlsMissingBodyAsync("a@x.com", "INBOX"));
+
+        var stores = await OpenAsync();
+        Assert.Equal("hello secret text", (await stores.MailSync.GetBodyAsync("a@x.com", "INBOX", "1"))?.TextBody);
+    }
+
+    [Fact]
+    public async Task BodyInOwnFile_SavedAgain_KeepsOneFile_AndBackInTheRow_RemovesIt()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody { TextBody = "first" }, inOwnFile: true);
+        var file = Assert.Single(BodyFiles());
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody { TextBody = "second" }, inOwnFile: true);
+        Assert.Equal(file, Assert.Single(BodyFiles()));
+        Assert.Equal("second", (await mail.GetBodyAsync("a@x.com", "INBOX", "1"))?.TextBody);
+
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody { TextBody = "third" });
+        Assert.Empty(BodyFiles());
+        Assert.Equal("third", (await mail.GetBodyAsync("a@x.com", "INBOX", "1"))?.TextBody);
+    }
+
+    [Fact]
+    public async Task BodyInOwnFile_GoesWithItsMessage_AndItsAccount()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>"), Mail("2", 2, "<two@x>")]);
+        await mail.UpsertAsync("b@x.com", "INBOX", [Mail("3", 3, "<three@x>")]);
+        foreach (var (account, uidl) in new[] { ("a@x.com", "1"), ("a@x.com", "2"), ("b@x.com", "3") })
+            await mail.UpsertBodyAsync(account, "INBOX", uidl, new StoredMailBody { TextBody = uidl }, inOwnFile: true);
+        Assert.Equal(3, BodyFiles().Length);
+
+        await mail.DeleteAsync("a@x.com", "INBOX", "1");
+        Assert.Equal(2, BodyFiles().Length);
+        Assert.Null(await mail.GetBodyAsync("a@x.com", "INBOX", "1"));
+
+        await mail.DeleteAccountDataAsync("a@x.com");
+        Assert.Single(BodyFiles());
+        Assert.Equal("3", (await mail.GetBodyAsync("b@x.com", "INBOX", "3"))?.TextBody);
+    }
+
+    [Fact]
+    public async Task BodyInOwnFile_WhenTheFileIsGone_CountsAsNotSaved()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<one@x>")]);
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody { TextBody = "gone" }, inOwnFile: true);
+
+        File.Delete(Assert.Single(BodyFiles()));
+
+        Assert.Null(await mail.GetBodyAsync("a@x.com", "INBOX", "1"));
+    }
+
+    [Fact]
+    public async Task CachedPage_IsTheNewestFirst_LikeTheWholeFolder()
+    {
+        var mail = (await OpenAsync()).MailSync;
+        var start = new DateTimeOffset(2026, 11, 1, 8, 0, 0, TimeSpan.FromHours(-5));
+        StoredMailSummary Dated(int i, DateTimeOffset date)
+        {
+            var m = Mail(i.ToString(), (uint)i, $"<m{i}@x>");
+            m.Date = date;
+            return m;
+        }
+        // Dates out of order, and one moved later by an update.
+        var rows = Enumerable.Range(1, 30).Select(i => Dated(i, start.AddHours((i * 7) % 30))).ToList();
+        await mail.UpsertAsync("a@x.com", "INBOX", rows);
+        await mail.UpsertAsync("a@x.com", "INBOX/Old", [Dated(99, start.AddYears(1))]);
+        await mail.UpsertAsync("a@x.com", "INBOX", [Dated(1, start.AddDays(10))]);
+
+        var whole = (await mail.GetCachedSummariesAsync("a@x.com", "INBOX")).Select(s => s.Uidl).ToList();
+        var first = (await mail.GetCachedPageAsync("a@x.com", "INBOX", 0, 10)).Select(s => s.Uidl).ToList();
+        var second = (await mail.GetCachedPageAsync("a@x.com", "INBOX", 10, 10)).Select(s => s.Uidl).ToList();
+
+        Assert.Equal(30, whole.Count);
+        Assert.Equal("1", first[0]);
+        Assert.Equal(whole.Take(10), first);
+        Assert.Equal(whole.Skip(10).Take(10), second);
+    }
+
     [Fact]
     public async Task FirstSync_MatchesContacts_ByEmail_OrByNameAndPhone_WhenNeitherHasAnEmail()
     {

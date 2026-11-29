@@ -189,6 +189,37 @@ public class MailKitEmailService : IEmailService
         CurrentAccount = account;
     }
 
+    public async Task ChangePasswordAsync(MailAccount account, string newPassword, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(account);
+        ArgumentNullException.ThrowIfNull(newPassword);
+        if (account.IsOAuth)
+            throw new InvalidOperationException("This account signs in with its provider, not a password.");
+
+        // Tried on the account itself so background work picks it up at once when it's accepted;
+        // put back when it isn't. The same refused password again isn't sent (see AuthenticateAsync).
+        var previous = account.Password;
+        account.Password = newPassword;
+        try
+        {
+            if (account.IsPop3)
+            {
+                using var pop3 = await ConnectPop3Async(account, cancellationToken).ConfigureAwait(false);
+                await pop3.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            }
+            else
+            {
+                using var imap = await ConnectImapAsync(account, cancellationToken).ConfigureAwait(false);
+                await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        catch
+        {
+            account.Password = previous;
+            throw;
+        }
+    }
+
     public async Task<bool> RefreshSignInTokenAsync(MailAccount account, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(account);
@@ -783,16 +814,18 @@ public class MailKitEmailService : IEmailService
                 .ConfigureAwait(false);
         }
 
-        var cached = await _syncStore.GetCachedSummariesAsync(accountKey, cacheFolder, cancellationToken)
+        var readStarted = System.Diagnostics.Stopwatch.StartNew();
+        // Only the page shown, from the sort-key index (Joe 2026-11-28: 2,050 rows were read for 50).
+        var page = await _syncStore.GetCachedPageAsync(accountKey, cacheFolder, skip, take, cancellationToken)
             .ConfigureAwait(false);
+        // The database part of a list load, apart from the wait for the screen (Joe 2026-11-28).
+        System.Diagnostics.Debug.WriteLine($"[MailCache] {cacheFolder}: {page.Count} rows read in {readStarted.ElapsedMilliseconds} ms");
 
             // Before returning, attach any known avatar URLs from the trusted-image store or
             // leave AvatarUrl empty (UI falls back to initials). The MailSyncDatabase stores
             // only the header summary fields; avatar resolution happens here when building
             // EmailSummary objects to avoid scattering contact-photo logic higher in the app.
-            var list = cached
-            .Skip(skip)
-            .Take(take)
+            var list = page
             .Select(s => new EmailSummary
             {
                 Uid = s.Uid,
@@ -809,7 +842,6 @@ public class MailKitEmailService : IEmailService
             // goCORA's own Sent folder: a list row names who it went to, not this account.
             if (string.Equals(cacheFolder, SentFolderName, StringComparison.OrdinalIgnoreCase))
             {
-                var page = cached.Skip(skip).Take(take).ToList();
                 for (var i = 0; i < page.Count; i++)
                 {
                     if (!string.IsNullOrEmpty(page[i].To))
@@ -886,9 +918,15 @@ public class MailKitEmailService : IEmailService
             return false;
 
         var account = RequireAccount();
-        var state = _folderSyncStates.GetOrAdd($"{AccountKey(account)}|{folderFullName}", _ => new FolderSyncState());
+        // INBOX is one folder whatever its case ("Inbox" from the side menu, "INBOX" from the
+        // start-up check): one sync at a time for it, not two at once (Joe 2026-11-28).
+        var syncKey = folderFullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : folderFullName;
+        var state = _folderSyncStates.GetOrAdd($"{AccountKey(account)}|{syncKey}", _ => new FolderSyncState());
         var myRequest = Interlocked.Increment(ref state.Requested);
+        var waitClock = System.Diagnostics.Stopwatch.StartNew();
         await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        if (waitClock.ElapsedMilliseconds > 100)
+            System.Diagnostics.Debug.WriteLine($"[Sync] {folderFullName}: waited {waitClock.ElapsedMilliseconds} ms for the sync before it");
         try
         {
             if (Interlocked.Read(ref state.CompletedFor) >= myRequest)
@@ -915,7 +953,8 @@ public class MailKitEmailService : IEmailService
             return false;   // POP3 downloads everything already
 
         // Same gate as SyncFolderAsync: one server conversation per folder at a time.
-        var state = _folderSyncStates.GetOrAdd($"{AccountKey(account)}|{folderFullName}", _ => new FolderSyncState());
+        var syncKey = folderFullName.Equals("INBOX", StringComparison.OrdinalIgnoreCase) ? "INBOX" : folderFullName;
+        var state = _folderSyncStates.GetOrAdd($"{AccountKey(account)}|{syncKey}", _ => new FolderSyncState());
         await state.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
@@ -1413,7 +1452,8 @@ public class MailKitEmailService : IEmailService
             body = await BodyFromPartsAsync(folder, info, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
         }
 
-        await _syncStore.UpsertBodyAsync(accountKey, folderName, uidl, body, cancellationToken).ConfigureAwait(false);
+        // IMAP: also on the server, so the text goes into its own file (claude/design-mail-body-files.md).
+        await _syncStore.UpsertBodyAsync(accountKey, folderName, uidl, body, cancellationToken, inOwnFile: true).ConfigureAwait(false);
         return true;
     }
 
@@ -1594,7 +1634,7 @@ public class MailKitEmailService : IEmailService
             await SaveServerPartAsync(folder, info.UniqueId, part, accountKey, folderFullName, uidl, attachment, cancellationToken)
                 .ConfigureAwait(false);
             await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
-            await _syncStore.UpsertBodyAsync(accountKey, folderFullName, uidl, body, cancellationToken).ConfigureAwait(false);
+            await _syncStore.UpsertBodyAsync(accountKey, folderFullName, uidl, body, cancellationToken, inOwnFile: true).ConfigureAwait(false);
         }
 
         if (string.IsNullOrEmpty(attachment.CachePath))
@@ -1616,12 +1656,26 @@ public class MailKitEmailService : IEmailService
         var imapFolderName = string.IsNullOrWhiteSpace(folderFullName) ? "INBOX" : folderFullName;
         var accountKey = AccountKey(account);
 
+        // How long each step took, written when the sync ends (Joe 2026-11-28: a sync of the
+        // Inbox took 14 s, and once never reported back).
+        var stageClock = System.Diagnostics.Stopwatch.StartNew();
+        var stages = new System.Text.StringBuilder();
+        void Stage(string name)
+        {
+            stages.Append(name).Append(' ').Append(stageClock.ElapsedMilliseconds).Append(" ms, ");
+            stageClock.Restart();
+        }
+        System.Diagnostics.Debug.WriteLine($"[Sync] {imapFolderName}: start");
+
         using var imap = await ConnectImapAsync(account, cancellationToken).ConfigureAwait(false);
+        Stage("connect");
 
         var folder = await OpenFolderAsync(imap, imapFolderName, FolderAccess.ReadOnly, cancellationToken)
             .ConfigureAwait(false);
+        Stage("open");
 
         var serverUids = await folder.SearchAsync(SearchQuery.All, cancellationToken).ConfigureAwait(false);
+        Stage($"search ({serverUids.Count} on server)");
         var serverUidls = serverUids.Select(u => u.Id.ToString()).ToList();
 
         // Known: saved summaries plus deleted-message records (never listed again).
@@ -1634,6 +1688,7 @@ public class MailKitEmailService : IEmailService
         var cached = await _syncStore.GetCachedSummariesAsync(accountKey, imapFolderName, cancellationToken)
             .ConfigureAwait(false);
         var serverCached = cached.Where(s => !s.IsLocalOnly).ToList();   // rows with a server UID
+        Stage($"saved rows ({cached.Count})");
         var unreadCachedUidls = serverCached.Where(s => !s.IsRead).Select(s => s.Uidl).ToHashSet();
 
         // Flags of the saved messages only (not the whole mailbox): what the read-state refresh needs.
@@ -1648,6 +1703,7 @@ public class MailKitEmailService : IEmailService
             foreach (var item in flagItems)
                 flagsByUid[item.UniqueId] = item.Flags ?? MessageFlags.None;
         }
+        Stage($"flags ({uidsForFlags.Count})");
 
         // Headers first (claude/design-imap-headers-first.md, Joe 2026-11-27): a sync only lists
         // messages (envelope, flags, structure), newest first, so the list shows in seconds even
@@ -1694,6 +1750,7 @@ public class MailKitEmailService : IEmailService
             await _syncStore.UpsertAsync(accountKey, imapFolderName, batch, cancellationToken).ConfigureAwait(false);
             newSummaries.AddRange(batch);
         }
+        Stage($"headers ({newSummaries.Count} new)");
 
         // Auto-route newly-synced mail from blacklisted senders/domains to the server's junk folder.
         await AutoJunkBlacklistedImapAsync(imap, folder, accountKey, imapFolderName, newSummaries, cancellationToken)
@@ -1733,11 +1790,15 @@ public class MailKitEmailService : IEmailService
         var serverUidlSet = serverUidls.ToHashSet();
         var localOnlyUidls = cached.Where(s => s.IsLocalOnly).Select(s => s.Uidl).ToHashSet();
         var staleUidls = FindStaleUidls(cached.Select(s => s.Uidl), serverUidlSet, localOnlyUidls);
+        Stage($"read state ({readStateRefreshCount})");
         foreach (var uidl in staleUidls)
             await _syncStore.DeleteAsync(accountKey, imapFolderName, uidl, cancellationToken).ConfigureAwait(false);
+        Stage($"removed ({staleUidls.Count})");
 
         await folder.CloseAsync(false, cancellationToken).ConfigureAwait(false);
         await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+        Stage("close");
+        System.Diagnostics.Debug.WriteLine($"[Sync] {imapFolderName}: {stages.ToString().TrimEnd(' ', ',')}");
 
         var imapChanged = newSummaries.Count > 0 || staleUidls.Count > 0 || readStateRefreshCount > 0;
         if (imapChanged)
@@ -3573,10 +3634,27 @@ public class MailKitEmailService : IEmailService
         }
         else
         {
+            var userName = account.EffectiveUserName;
+            var now = DateTime.UtcNow;
+            if (PasswordPausedUntil(userName, account.Password, now) is { } pausedUntil)
+                throw new MailPasswordRejectedException(userName, pausedUntil);
             try
             {
-                await client.AuthenticateAsync(account.EffectiveUserName, account.Password, cancellationToken)
+                await client.AuthenticateAsync(userName, account.Password, cancellationToken)
                     .ConfigureAwait(false);
+                ForgetRejectedPassword(userName);
+            }
+            catch (AuthenticationException ex)
+            {
+                RecordRejectedPassword(userName, account.Password, now);
+                if (IsGmailAppPasswordFailure(userName, ex))
+                    throw new InvalidOperationException(
+                        "Google rejected the password because this account requires an App Password " +
+                        "(or sign-in with Google/OAuth). Generate one at " +
+                        "https://myaccount.google.com/apppasswords and use it here instead of your " +
+                        "regular Gmail password, or use \"Sign in with Google\" instead.",
+                        ex);
+                throw new MailPasswordRejectedException(userName, null, ex);
             }
             catch (Exception ex) when (IsGmailAppPasswordFailure(account.EffectiveUserName, ex))
             {
@@ -3588,6 +3666,38 @@ public class MailKitEmailService : IEmailService
                     ex);
             }
         }
+    }
+
+    // ---- A refused password isn't retried (Joe 2026-11-28) ------------------------------------
+    // After the password was changed on the server, goCORA kept trying the old one in the
+    // background on every device, and the host's firewall blocked Joe's whole home address
+    // (all mail from it then failed with TLS errors). Once a server refuses a password, that same
+    // password isn't sent again for RejectedPasswordPause; a different one (the user entered the
+    // new password) is tried at once. Only a fingerprint is kept, in memory.
+
+    internal static readonly TimeSpan RejectedPasswordPause = TimeSpan.FromMinutes(30);
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Fingerprint, DateTime AtUtc)> _rejectedPasswords =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static string PasswordFingerprint(string userName, string password) =>
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(userName.Trim().ToLowerInvariant() + "\n" + password)));
+
+    internal static void RecordRejectedPassword(string userName, string password, DateTime nowUtc) =>
+        _rejectedPasswords[userName.Trim()] = (PasswordFingerprint(userName, password), nowUtc);
+
+    internal static void ForgetRejectedPassword(string userName) =>
+        _rejectedPasswords.TryRemove(userName.Trim(), out _);
+
+    /// <summary>When this exact password was refused less than <see cref="RejectedPasswordPause"/> ago: until when it's paused.</summary>
+    internal static DateTime? PasswordPausedUntil(string userName, string password, DateTime nowUtc)
+    {
+        if (!_rejectedPasswords.TryGetValue(userName.Trim(), out var rejected)
+            || rejected.Fingerprint != PasswordFingerprint(userName, password))
+            return null;
+        var until = rejected.AtUtc + RejectedPasswordPause;
+        return nowUtc < until ? until : null;
     }
 
     /// <summary>

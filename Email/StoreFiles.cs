@@ -41,6 +41,14 @@ internal static class StoreFiles
     /// <summary>Subdirectory of the app data directory holding synced (POP3) attachments.</summary>
     public const string AttachmentsDirectory = "mail_attachments";
 
+    /// <summary>
+    /// Subdirectory of the app data directory holding message text, one encrypted file per message
+    /// (claude/design-mail-body-files.md). Deliberately not in <see cref="Databases"/>: a backup
+    /// doesn't carry it (only server mail is stored this way so far, and it is fetched again).
+    /// <see cref="IDataStores.WipeAllAsync"/> deletes it.
+    /// </summary>
+    public const string BodiesDirectory = "mail_bodies";
+
     /// <summary>Every encrypted database file, in the order they are opened/archived.</summary>
     public static readonly string[] Databases =
     [

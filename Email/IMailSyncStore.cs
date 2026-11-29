@@ -173,6 +173,12 @@ public interface IMailSyncStore
     Task<List<StoredMailSummary>> GetCachedSummariesAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default);
 
+    /// <summary>One page of a folder's cached messages, newest first.</summary>
+    async Task<List<StoredMailSummary>> GetCachedPageAsync(
+        string accountKey, string folderFullName, int skip, int take, CancellationToken cancellationToken = default) =>
+        (await GetCachedSummariesAsync(accountKey, folderFullName, cancellationToken).ConfigureAwait(false))
+            .Skip(skip).Take(take).ToList();
+
     /// <summary>How many messages are cached for the given account/folder.</summary>
     async Task<int> CountCachedAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
@@ -255,9 +261,14 @@ public interface IMailSyncStore
     /// Stores the full body and attachment metadata for a message, fetched once
     /// during sync so later reads never need the server.
     /// </summary>
+    /// <param name="inOwnFile">
+    /// The text goes into its own encrypted file instead of the database (claude/design-mail-body-files.md):
+    /// for mail that is also on the server. Mail only on this device (POP3, goCORA's own Sent copies)
+    /// stays in the database until backups carry the files.
+    /// </param>
     Task UpsertBodyAsync(
         string accountKey, string folderFullName, string uidl, StoredMailBody body,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default, bool inOwnFile = false);
 
     /// <summary>Returns the cached full body/attachments for a message, or null if not cached yet.</summary>
     Task<StoredMailBody?> GetBodyAsync(

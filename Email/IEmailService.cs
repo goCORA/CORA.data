@@ -87,6 +87,15 @@ public interface IEmailService
     Task SignInAsync(MailAccount account, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Signs in once to the account's incoming server with <paramref name="newPassword"/>; when the
+    /// server accepts it, the account uses it from now on (incoming and outgoing). Throws (a refused
+    /// sign-in, a connection problem) when it doesn't, and the account keeps its old password. The
+    /// caller saves the account. Not for accounts that sign in with Google or Microsoft.
+    /// </summary>
+    Task ChangePasswordAsync(MailAccount account, string newPassword, CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException();
+
+    /// <summary>
     /// Registers an account without validating server connectivity.
     /// Use when credentials are saved manually and a live connection is not required.
     /// </summary>

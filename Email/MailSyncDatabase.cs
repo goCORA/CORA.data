@@ -26,6 +26,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
     private readonly ILiteCollection<CustomFolderDoc> _customFolders;
     private readonly ILiteCollection<RescuedMessageDoc> _rescued;
     private readonly string _attachmentsRoot;
+    private readonly string _bodiesRoot;
     // Tracks (accountKey, folder) pairs already checked for duplicate uids this process,
     // so the full-collection repair scan runs at most once per folder per app run instead
     // of on every message load (GetMessagesAsync/GetCachedSummariesAsync are called far
@@ -33,8 +34,11 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
     // can be triggered concurrently from GetMessagesAsync and SyncFolderAsync.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _repairedFolders = new(StringComparer.OrdinalIgnoreCase);
 
-    public MailSyncDatabase(string path, string attachmentsRoot)
+    /// <param name="bodiesRoot">Where message text in its own files goes; by default <see cref="StoreFiles.BodiesDirectory"/> beside the attachments folder.</param>
+    public MailSyncDatabase(string path, string attachmentsRoot, string? bodiesRoot = null)
     {
+        _bodiesRoot = bodiesRoot
+            ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(attachmentsRoot)) ?? ".", StoreFiles.BodiesDirectory);
         _file = EncryptedLiteDbFile.Open(path);
 
         // Once all bodies have been compressed (see CompressExistingBodies), the next start gives
@@ -68,6 +72,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         _summaries = _file.Database.GetCollection<MailSummaryDoc>("MailSummaries");
         _summaries.EnsureIndex(s => s.AccountKey);
         _summaries.EnsureIndex(s => s.FolderName);
+        _summaries.EnsureIndex(s => s.NewestFirstKey);
 
         _deletedUidls = _file.Database.GetCollection<DeletedUidlDoc>("DeletedUidls");
         _deletedUidls.EnsureIndex(d => d.AccountKey);
@@ -121,6 +126,13 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 System.Diagnostics.Debug.WriteLine($"[DbSize] {name}: {count} docs, {bytes / 1048576.0:F1} MB");
             }
             System.Diagnostics.Debug.WriteLine($"[DbSize] all documents: {total / 1048576.0:F1} MB (the rest of the file is indexes and free space)");
+            long inFiles = 0, inFilesBytes = 0;
+            foreach (var doc in _bodies.Find(b => b.BodyFile != null))
+            {
+                inFiles++;
+                inFilesBytes += doc.BodyBytes;
+            }
+            System.Diagnostics.Debug.WriteLine($"[DbSize] message text in its own files: {inFiles} messages, {inFilesBytes / 1048576.0:F1} MB (outside this file)");
 
             // Bodies by account/folder, biggest first, and how much of them is HTML.
             var byFolder = new Dictionary<string, (long Count, long Bytes, long Html, long Text)>();
@@ -259,7 +271,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 if (doc is null || !string.IsNullOrWhiteSpace(doc.To))
                     continue;
                 doc.To = to;
-                _summaries.Update(doc);
+                UpdateSummary(doc);
             }
         }, cancellationToken);
 
@@ -274,7 +286,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 if (doc is null || doc.IsLocalOnly)
                     continue;
                 doc.IsLocalOnly = true;
-                _summaries.Update(doc);
+                UpdateSummary(doc);
             }
         }, cancellationToken);
 
@@ -331,7 +343,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             return doc.Uidl;
 
         doc.Uidl = recovered;
-        _summaries.Update(doc);
+        UpdateSummary(doc);
 
         // The body row shares the same id, so its Uidl needs the same repair for consistency
         // (GetBodyAsync itself only needs the id, but keep the field truthful).
@@ -395,7 +407,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 var isRead = existing?.IsRead ?? summary.IsRead;
                 var isImportant = existing?.IsImportant ?? summary.IsImportant;
 
-                _summaries.Upsert(new MailSummaryDoc
+                UpsertSummary(new MailSummaryDoc
                 {
                     Id = id,
                     AccountKey = accountKey,
@@ -421,6 +433,82 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             }
         }, cancellationToken);
 
+    private static string SortKeyOf(MailSummaryDoc doc) =>
+        MakeKey(doc.AccountKey, doc.FolderName,
+            (long.MaxValue - doc.Date.UtcTicks).ToString("D19", System.Globalization.CultureInfo.InvariantCulture));
+
+    // Every write of a summary goes through these two, so its sort key always matches its folder and date.
+    private void UpsertSummary(MailSummaryDoc doc)
+    {
+        doc.NewestFirstKey = SortKeyOf(doc);
+        _summaries.Upsert(doc);
+    }
+
+    private void UpdateSummary(MailSummaryDoc doc)
+    {
+        doc.NewestFirstKey = SortKeyOf(doc);
+        _summaries.Update(doc);
+    }
+
+    private StoredMailSummary ToStored(MailSummaryDoc s) => new()
+    {
+        Uidl = RepairUidlIfEmpty(s),
+        Uid = s.Uid,
+        From = s.From,
+        To = s.To ?? string.Empty,
+        Subject = s.Subject,
+        Date = s.Date,
+        IsRead = s.IsRead,
+        HasAttachments = s.HasAttachments,
+        IsLocalOnly = s.IsLocalOnly,
+        IsImportant = s.IsImportant,
+        MessageId = s.MessageId ?? string.Empty,
+        InReplyTo = s.InReplyTo ?? string.Empty,
+        References = s.References ?? string.Empty,
+    };
+
+    /// <summary>
+    /// One page of a folder, newest first, read from the sort-key index: the first page of a
+    /// 2,050-message Inbox read all 2,050 rows (Joe 2026-11-28). When some rows of the folder
+    /// have no sort key yet (written before it existed), the whole folder is read once and their
+    /// keys are written. Trash goes through <see cref="GetCachedSummariesAsync"/> for its repair.
+    /// </summary>
+    public async Task<List<StoredMailSummary>> GetCachedPageAsync(
+        string accountKey, string folderFullName, int skip, int take, CancellationToken cancellationToken = default)
+    {
+        if (string.Equals(folderFullName, "Trash", StringComparison.OrdinalIgnoreCase))
+            return (await GetCachedSummariesAsync(accountKey, folderFullName, cancellationToken).ConfigureAwait(false))
+                .Skip(skip).Take(take).ToList();
+
+        return await Task.Run(() =>
+        {
+            var prefix = FolderPrefix(accountKey, folderFullName);
+            var rows = _summaries.Count(Query.StartsWith("_id", prefix));
+            var keyed = _summaries.Count(Query.StartsWith(nameof(MailSummaryDoc.NewestFirstKey), prefix));
+            if (keyed == rows)
+            {
+                var page = _summaries.Query()
+                    .Where(Query.StartsWith(nameof(MailSummaryDoc.NewestFirstKey), prefix))
+                    .OrderBy(s => s.NewestFirstKey)
+                    .Skip(skip)
+                    .Limit(take)
+                    .ToList()
+                    .Where(s => InFolder(s.AccountKey, s.FolderName, accountKey, folderFullName))
+                    .ToList();
+                // Never a short page: if the index gave fewer than the folder holds, read it all below.
+                if (page.Count >= Math.Min(take, Math.Max(0, rows - skip)))
+                    return page.Select(ToStored).ToList();
+                System.Diagnostics.Debug.WriteLine(
+                    $"[MailCache] {folderFullName}: the index gave {page.Count} of {Math.Min(take, rows - skip)} rows; reading the whole folder");
+            }
+
+            var all = SummariesIn(accountKey, folderFullName).ToList();
+            foreach (var doc in all.Where(d => d.NewestFirstKey != SortKeyOf(d)))
+                UpdateSummary(doc);
+            return all.OrderByDescending(s => s.Date).Skip(skip).Take(take).Select(ToStored).ToList();
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
     public Task<List<StoredMailSummary>> GetCachedSummariesAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>
         Task.Run(() =>
@@ -441,24 +529,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 && _repairedFolders.TryAdd(MakeKey(accountKey, folderFullName, "__trash-dupe-check__"), 0))
                 RepairDuplicateUids(accountKey, folderFullName, docs);
 
-            return docs
-                .Select(s => new StoredMailSummary
-                {
-                    Uidl = RepairUidlIfEmpty(s),
-                    Uid = s.Uid,
-                    From = s.From,
-                    To = s.To ?? string.Empty,
-                    Subject = s.Subject,
-                    Date = s.Date,
-                    IsRead = s.IsRead,
-                    HasAttachments = s.HasAttachments,
-                    IsLocalOnly = s.IsLocalOnly,
-                    IsImportant = s.IsImportant,
-                    MessageId = s.MessageId ?? string.Empty,
-                    InReplyTo = s.InReplyTo ?? string.Empty,
-                    References = s.References ?? string.Empty,
-                })
-                .ToList();
+            return docs.Select(ToStored).ToList();
         }, cancellationToken);
 
     /// <summary>
@@ -482,7 +553,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
 
             doc.Uid = NextUid(accountKey, folderFullName);
             seenUids.Add(doc.Uid);
-            _summaries.Update(doc);
+            UpdateSummary(doc);
         }
     }
 
@@ -536,7 +607,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 return;
 
             doc.IsRead = isRead;
-            _summaries.Update(doc);
+            UpdateSummary(doc);
         }, cancellationToken);
 
     public Task SetImportantAsync(
@@ -564,7 +635,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 return;
 
             doc.IsImportant = isImportant;
-            _summaries.Update(doc);
+            UpdateSummary(doc);
         }, cancellationToken);
 
     public Task<string?> GetUidlForUidAsync(
@@ -587,6 +658,8 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
 
             _summaries.Delete(id);
             _bodies.Delete(id);
+            if (body?.BodyFile is { } bodyFile)
+                DeleteBodyFile(bodyFile);
 
             _deletedUidls.Upsert(new DeletedUidlDoc
             {
@@ -628,7 +701,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 summary.Uid = destinationUid;
                 summary.Uidl = destUidl;
                 summary.IsLocalOnly = false;
-                _summaries.Upsert(summary);
+                UpsertSummary(summary);
             }
 
             var body = _bodies.FindById(sourceId);
@@ -676,7 +749,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 // (possibly non-server) Uidl as an orphan and moves it straight back
                 // to Trash - see SyncFolderAsync's orphan-pruning in MailKitEmailService.
                 summary.IsLocalOnly = true;
-                _summaries.Upsert(summary);
+                UpsertSummary(summary);
             }
 
             var body = _bodies.FindById(sourceId);
@@ -766,7 +839,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 // (e.g. permanent delete) can silently resolve to and affect a different one.
                 // Reassign a Uid that is guaranteed unique within Trash for this account.
                 summary.Uid = NextUid(accountKey, trashFolder);
-                _summaries.Upsert(summary);
+                UpsertSummary(summary);
             }
 
             var body = _bodies.FindById(sourceId);
@@ -792,21 +865,37 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
 
     public Task UpsertBodyAsync(
         string accountKey, string folderFullName, string uidl, StoredMailBody body,
-        CancellationToken cancellationToken = default) =>
+        CancellationToken cancellationToken = default, bool inOwnFile = false) =>
         Task.Run(() =>
         {
             var id = MakeKey(accountKey, folderFullName, uidl);
-            _bodies.Upsert(new MessageBodyDoc
+            var existing = _bodies.FindById(id);
+            var doc = new MessageBodyDoc
             {
                 Id = id,
                 AccountKey = accountKey,
                 FolderName = folderFullName,
                 Uidl = uidl,
                 To = body.To,
-                TextBodyZ = PackText(body.TextBody),
-                HtmlBodyZ = PackText(body.HtmlBody),
                 Attachments = body.Attachments,
-            });
+            };
+            var textZ = PackText(body.TextBody);
+            var htmlZ = PackText(body.HtmlBody);
+            if (inOwnFile)
+            {
+                // The same file again when the message is saved again (e.g. after an attachment
+                // download): written first, then the row, so a crash never leaves a row without its file.
+                doc.BodyFile = existing?.BodyFile;
+                WriteBodyFile(doc, textZ, htmlZ);
+                _bodies.Upsert(doc);
+                return;
+            }
+
+            doc.TextBodyZ = textZ;
+            doc.HtmlBodyZ = htmlZ;
+            _bodies.Upsert(doc);
+            if (existing?.BodyFile is { } oldFile)
+                DeleteBodyFile(oldFile);
         }, cancellationToken);
 
     public Task<StoredMailBody?> GetBodyAsync(
@@ -818,14 +907,86 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             if (doc is null)
                 return null;
 
+            byte[]? textZ = doc.TextBodyZ, htmlZ = doc.HtmlBodyZ;
+            if (doc.BodyFile is not null && !TryReadBodyFile(doc.BodyFile, out textZ, out htmlZ))
+                return null;   // its file is gone: treated as not saved, so the message is fetched again
+
             return new StoredMailBody
             {
                 To = doc.To,
-                TextBody = UnpackText(doc.TextBodyZ, doc.TextBody),
-                HtmlBody = UnpackText(doc.HtmlBodyZ, doc.HtmlBody),
+                TextBody = UnpackText(textZ, doc.TextBody),
+                HtmlBody = UnpackText(htmlZ, doc.HtmlBody),
                 Attachments = doc.Attachments,
             };
         }, cancellationToken);
+
+    // ---- Message text in its own encrypted file (claude/design-mail-body-files.md) ----------
+    // The file holds the two packed texts as one small BSON document {t, h}; its name is random,
+    // so nothing about the message shows on disk, and it stays the same when the row moves.
+
+    private string BodyFilePath(string bodyFile) =>
+        Path.Combine(_bodiesRoot, bodyFile[..2], bodyFile + ".cora");
+
+    private void WriteBodyFile(MessageBodyDoc doc, byte[]? textZ, byte[]? htmlZ)
+    {
+        doc.BodyFile ??= Guid.NewGuid().ToString("N");
+        var bytes = BsonSerializer.Serialize(new BsonDocument
+        {
+            ["t"] = textZ is null ? BsonValue.Null : new BsonValue(textZ),
+            ["h"] = htmlZ is null ? BsonValue.Null : new BsonValue(htmlZ),
+        });
+        EncryptedBlobFile.Write(BodyFilePath(doc.BodyFile), bytes);
+        doc.BodyBytes = bytes.Length;
+        doc.TextBodyZ = doc.HtmlBodyZ = null;
+        doc.TextBody = doc.HtmlBody = null;
+    }
+
+    private bool TryReadBodyFile(string bodyFile, out byte[]? textZ, out byte[]? htmlZ)
+    {
+        textZ = htmlZ = null;
+        byte[]? bytes;
+        try
+        {
+            bytes = EncryptedBlobFile.Read(BodyFilePath(bodyFile));
+        }
+        catch (Exception ex)
+        {
+            // Unreadable for any reason: the message is fetched again rather than failing to open.
+            System.Diagnostics.Debug.WriteLine($"[MailSync] could not read a message file: {ex.Message}");
+            return false;
+        }
+        if (bytes is null)
+            return false;
+        try
+        {
+            var doc = BsonSerializer.Deserialize(bytes);
+            textZ = doc["t"].IsBinary ? doc["t"].AsBinary : null;
+            htmlZ = doc["h"].IsBinary ? doc["h"].AsBinary : null;
+            return true;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[MailSync] a message file is damaged: {ex.Message}");
+            return false;
+        }
+        finally
+        {
+            Cora.Wipe(bytes);
+        }
+    }
+
+    private void DeleteBodyFile(string bodyFile)
+    {
+        try
+        {
+            EncryptedBlobFile.Delete(BodyFilePath(bodyFile));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Left for the orphan sweep (step 3).
+            System.Diagnostics.Debug.WriteLine($"[MailSync] could not delete a message file: {ex.Message}");
+        }
+    }
 
     public async Task<string> SaveAttachmentAsync(
         string accountKey, string folderFullName, string uidl, string partSpecifier, string fileName,
@@ -926,6 +1087,17 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 messages++;
                 if (_bodies.FindById(summary.Id) is not { } body)
                     continue;
+                // The archive is self-contained: text kept in its own file goes into the row.
+                if (body.BodyFile is { } bodyFile)
+                {
+                    if (TryReadBodyFile(bodyFile, out var textZ, out var htmlZ))
+                    {
+                        body.TextBodyZ = textZ;
+                        body.HtmlBodyZ = htmlZ;
+                    }
+                    body.BodyFile = null;
+                    body.BodyBytes = 0;
+                }
                 body.Attachments = body.Attachments.Select(a => ForExport(a, attachments)).ToList();
                 bodies.Upsert(body);
             }
@@ -998,7 +1170,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                         uids.Add(summary.Uid);
                     }
 
-                    _summaries.Upsert(summary);
+                    UpsertSummary(summary);
                     seen.Add(UidlMark(summary.Uidl));
                     if (!string.IsNullOrEmpty(summary.MessageId))
                         seen.Add(summary.MessageId);
@@ -1149,8 +1321,12 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             if (accountKey.Length == 0)
                 return;
 
+            var bodyFiles = _bodies.Find(b => b.AccountKey == accountKey && b.BodyFile != null)
+                .Select(b => b.BodyFile!).ToList();
             _summaries.DeleteMany(s => s.AccountKey == accountKey);
             _bodies.DeleteMany(b => b.AccountKey == accountKey);
+            foreach (var bodyFile in bodyFiles)
+                DeleteBodyFile(bodyFile);
             _deletedUidls.DeleteMany(d => d.AccountKey == accountKey);
             _folders.DeleteMany(f => f.AccountKey == accountKey);
             _customFolders.DeleteMany(f => f.AccountKey == accountKey);
@@ -1225,7 +1401,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 _summaries.Delete(summary.Id);
                 summary.Id = MakeKey(accountKey, newFolderFullName, summary.Uidl);
                 summary.FolderName = newFolderFullName;
-                _summaries.Upsert(summary);
+                UpsertSummary(summary);
             }
 
             foreach (var body in BodiesIn(accountKey, oldFolderFullName).ToList())
@@ -1292,6 +1468,13 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         public string MessageId { get; set; } = string.Empty;
         public string InReplyTo { get; set; } = string.Empty;
         public string References { get; set; } = string.Empty;
+
+        // "account|folder|<long.MaxValue - UTC ticks>" (2026-11-28), indexed: a folder's newest
+        // messages come first in the index's normal (ascending) order, so a page is read from the
+        // index without reading the whole folder. (A descending read of a prefix search returned
+        // nothing.) Absent from older documents: written the first time their folder is read
+        // (GetCachedPageAsync).
+        public string? NewestFirstKey { get; set; }
     }
 
     private sealed class DeletedUidlDoc
@@ -1318,6 +1501,12 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         public byte[]? TextBodyZ { get; set; }
         public byte[]? HtmlBodyZ { get; set; }
         public List<StoredMailAttachment> Attachments { get; set; } = [];
+
+        // The text in its own encrypted file (2026-11-28, claude/design-mail-body-files.md): the
+        // file's random name under the bodies folder, and its size; the text fields above are then
+        // empty. Null: the text is in this row (older rows, and mail only on this device).
+        public string? BodyFile { get; set; }
+        public long BodyBytes { get; set; }
     }
 
     private sealed class FolderInfoEntry

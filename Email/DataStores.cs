@@ -732,6 +732,20 @@ public sealed class SecureDataStores : IDataStores, IDisposable
             }
         }
 
+        // Message text in its own encrypted files: nothing else holds anything in this folder.
+        var bodies = Path.Combine(baseDir, StoreFiles.BodiesDirectory);
+        if (Directory.Exists(bodies))
+        {
+            try
+            {
+                Directory.Delete(bodies, recursive: true);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                failed.Add(bodies);
+            }
+        }
+
         var attachments = Path.Combine(baseDir, StoreFiles.AttachmentsDirectory);
         if (Directory.Exists(attachments))
         {
