@@ -128,6 +128,8 @@ public class MailKitEmailService : IEmailService
     /// <summary>Raised whenever folder metadata (counts/unread) may have changed.</summary>
     public event EventHandler? FoldersChanged;
 
+    public event EventHandler<string>? FolderNamesListed;
+
     private void OnFoldersChanged() => FoldersChanged?.Invoke(this, EventArgs.Empty);
 
     public event EventHandler? CurrentAccountChanged;
@@ -226,23 +228,29 @@ public class MailKitEmailService : IEmailService
             _accounts.Add(account);
 
         CurrentAccount = account;
-        ListFoldersIfNeverListed(account);
+        ListFoldersAheadIfNeeded(account);
     }
 
     // A mail account on this device whose folders were never listed here (added by sync, on the
     // Accounts page, or at start-up after a restore) gets them listed in the background, so the side
     // menu shows them at once instead of "Loading folders…" when the account is first opened
-    // (Joe 2026-11-29). One account at a time, after the touch pause; an account already listed
-    // (its folders are saved) costs nothing, so start-up doesn't list every account again. Skipped
-    // until the account can sign in: a synced password account whose password hasn't arrived yet,
-    // or a Microsoft account not signed in on this device. Failures are only logged: the menu still
-    // lists the folders when the account is opened.
-    private readonly SemaphoreSlim _firstListingGate = new(1, 1);
+    // (Joe 2026-11-29). Up to 4 accounts at the same time, each on its own connection (usually to
+    // different servers), after the touch pause; an account already listed (its folders are saved)
+    // costs nothing, so start-up doesn't list every account again. Skipped until the account can
+    // sign in: a synced password account whose password hasn't arrived yet (called again when it
+    // does), or a Microsoft account not signed in on this device. Failures are only logged: the
+    // menu still lists the folders when the account is opened.
+    private readonly SemaphoreSlim _firstListingGate = new(4, 4);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _listingAhead = new(StringComparer.OrdinalIgnoreCase);
 
-    private void ListFoldersIfNeverListed(MailAccount account)
+    public void ListFoldersAheadIfNeeded(MailAccount account)
     {
+        ArgumentNullException.ThrowIfNull(account);
         if (account.IsOAuth ? string.IsNullOrEmpty(account.RefreshToken) : string.IsNullOrEmpty(account.Password))
             return;
+        var key = AccountKey(account);
+        if (!_listingAhead.TryAdd(key, 0))
+            return;   // already queued or running
         _ = Task.Run(async () =>
         {
             await _firstListingGate.WaitAsync().ConfigureAwait(false);
@@ -261,6 +269,7 @@ public class MailKitEmailService : IEmailService
             finally
             {
                 _firstListingGate.Release();
+                _listingAhead.TryRemove(key, out _);
             }
         });
     }
@@ -301,6 +310,7 @@ public class MailKitEmailService : IEmailService
             account.Password = previous;
             throw;
         }
+        ListFoldersAheadIfNeeded(account);   // a password that works at last: its folders, if never listed
     }
 
     public async Task<bool> RefreshSignInTokenAsync(MailAccount account, CancellationToken cancellationToken = default)
@@ -321,7 +331,7 @@ public class MailKitEmailService : IEmailService
         _accounts.Add(account);
         CurrentAccount ??= account;
         AccountsChanged?.Invoke(this, EventArgs.Empty);
-        ListFoldersIfNeverListed(account);
+        ListFoldersAheadIfNeeded(account);
     }
 
     public void AddAccount(MailAccount account, int position)
@@ -332,7 +342,7 @@ public class MailKitEmailService : IEmailService
         _accounts.Insert(Math.Clamp(position, 0, _accounts.Count), account);
         CurrentAccount ??= account;
         AccountsChanged?.Invoke(this, EventArgs.Empty);
-        ListFoldersIfNeverListed(account);
+        ListFoldersAheadIfNeeded(account);
     }
 
     public void SignOut()
@@ -660,6 +670,29 @@ public class MailKitEmailService : IEmailService
         if (junkFolder is not null
             && !ordered.Any(o => o.FullName.Equals(junkFolder.FullName, StringComparison.OrdinalIgnoreCase)))
             ordered.Add(junkFolder);
+
+        // Names first (Joe 2026-11-29): an account with no saved folder list gets its folder names
+        // saved now, right after the listing itself, so the side menu can show them while the counts
+        // below come one folder at a time (Gmail: 23 round trips, 8-11 s). The full list with counts
+        // replaces them at the end.
+        var namesKey = AccountKey(account);
+        if ((await _syncStore.GetCachedFoldersAsync(namesKey, cancellationToken).ConfigureAwait(false)).Count == 0)
+        {
+            var names = ordered
+                .Where(f => (f.Attributes & (FolderAttributes.NonExistent | FolderAttributes.NoSelect)) == 0
+                            && !f.Name.Equals(SentFolderName, StringComparison.OrdinalIgnoreCase))
+                .Select(f => new MailFolderInfo
+                {
+                    FullName = f.FullName,
+                    Name = f.Name,
+                    IsJunk = junkFolder is not null && f.FullName.Equals(junkFolder.FullName, StringComparison.OrdinalIgnoreCase),
+                })
+                .ToList();
+            names.Add(new MailFolderInfo { FullName = SentFolderName, Name = SentFolderName });
+            await _syncStore.UpsertFoldersAsync(namesKey, names, cancellationToken).ConfigureAwait(false);
+            System.Diagnostics.Debug.WriteLine($"[Folders] {namesKey}: {names.Count} folder names saved first, counts to follow");
+            FolderNamesListed?.Invoke(this, namesKey);
+        }
 
         foreach (var folder in ordered)
         {

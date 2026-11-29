@@ -30,6 +30,20 @@ public interface IEmailService
     event EventHandler? AccountsChanged;
 
     /// <summary>
+    /// An account with no saved folder list got its folder names saved, before their counts (the
+    /// argument is the account's address, lower case). The side menu shows them at once instead of
+    /// waiting for the whole listing (Joe 2026-11-29). Raised on a background thread.
+    /// </summary>
+    event EventHandler<string>? FolderNamesListed { add { } remove { } }
+
+    /// <summary>
+    /// Lists the account's folders in the background if they were never listed on this device and
+    /// the account can sign in (has a password, or a Microsoft sign-in): called when an account
+    /// joins, and again when its password arrives (sync, the password pop-up).
+    /// </summary>
+    void ListFoldersAheadIfNeeded(MailAccount account) { }
+
+    /// <summary>
     /// IMAP: how far the background saving of a folder's full copies has got (headers first,
     /// claude/design-imap-headers-first.md). Raised on a background thread; Saved == Total when done.
     /// </summary>
