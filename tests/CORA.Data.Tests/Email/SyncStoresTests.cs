@@ -279,6 +279,40 @@ public class SyncStoresTests : IDisposable
             : [];
 
     [Fact]
+    public async Task AfterAKeyChange_MessageFiles_AreRewrittenUnderTheCurrentKey_Once()
+    {
+        var stores = await OpenAsync();
+        var mail = stores.MailSync;
+        await mail.UpsertAsync("a@x.com", "INBOX", [Mail("1", 1, "<1@x>")]);
+        var saved = await mail.SaveAttachmentAsync("a@x.com", "INBOX", "1", "0", "f.txt", new MemoryStream([1, 2, 3]));
+        await mail.UpsertBodyAsync("a@x.com", "INBOX", "1", new StoredMailBody
+        {
+            TextBody = "old key",
+            Attachments = [new StoredMailAttachment { PartSpecifier = "0", FileName = "f.txt", Size = 3, CachePath = saved }],
+        }, inOwnFile: true);
+        Assert.Equal(0, await mail.ReencryptMessageFilesAsync());   // nothing asked for it yet
+        stores.Flush();
+        Close();
+
+        // Like a restore: everything on disk is now under a retired key.
+        await Cora.RotateMasterKeyAsync(_keys);
+        mail = (await OpenAsync()).MailSync;   // the mail file opens with the retired key
+        var files = BodyFiles().Append(saved).ToList();
+        var before = files.Select(File.ReadAllBytes).ToList();
+
+        Assert.Equal(2, await mail.ReencryptMessageFilesAsync());
+        for (var i = 0; i < files.Count; i++)
+            Assert.NotEqual(before[i], File.ReadAllBytes(files[i]));   // rewritten
+        Assert.Equal(0, await mail.ReencryptMessageFilesAsync());      // done once
+
+        Assert.Equal("old key", (await mail.GetBodyAsync("a@x.com", "INBOX", "1"))?.TextBody);
+        using var attachment = mail.OpenAttachment(saved);
+        using var copy = new MemoryStream();
+        attachment.CopyTo(copy);
+        Assert.Equal(new byte[] { 1, 2, 3 }, copy.ToArray());
+    }
+
+    [Fact]
     public async Task BodyInOwnFile_ReadsBack_IsEncrypted_AndSurvivesAReopen()
     {
         var mail = (await OpenAsync()).MailSync;

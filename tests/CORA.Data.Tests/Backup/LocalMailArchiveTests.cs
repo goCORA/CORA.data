@@ -220,6 +220,9 @@ public class LocalMailArchiveTests : IDisposable
             opened.CopyTo(read);
         Assert.Equal(new byte[] { 1, 2, 3 }, read.ToArray());
         Assert.False(Directory.Exists(Path.Combine(b, StoreFiles.PendingMailAttachments)));
+        // The attachment came under the backup's key: the merge asks for the check (step 7).
+        Assert.Equal(1, await to.ReencryptMessageFilesAsync());
+        Assert.Equal(0, await to.ReencryptMessageFilesAsync());
     }
 
     [Fact]

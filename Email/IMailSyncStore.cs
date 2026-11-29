@@ -313,6 +313,13 @@ public interface IMailSyncStore
         Task.FromResult(0);
 
     /// <summary>
+    /// After a restore, rewrites message files still under the backup's key under this device's
+    /// key (claude/design-mail-body-files.md, step 7). Returns how many files were checked.
+    /// </summary>
+    Task<int> ReencryptMessageFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
+    /// <summary>
     /// Persists the last-known folder list (name/totals) for an account so it can be
     /// shown instantly (e.g. expanding an account in the Shell flyout) without waiting
     /// on a live server round-trip. Overwrites any previously cached list for the account.

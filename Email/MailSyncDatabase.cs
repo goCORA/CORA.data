@@ -40,6 +40,15 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         _bodiesRoot = bodiesRoot
             ?? Path.Combine(Path.GetDirectoryName(Path.GetFullPath(attachmentsRoot)) ?? ".", StoreFiles.BodiesDirectory);
         _file = EncryptedLiteDbFile.Open(path);
+        if (_file.WasMigrated)
+        {
+            // Opened with a retired key (a restored backup): the message files beside it are under
+            // that key too, so they're rewritten under this device's key in the background
+            // (ReencryptMessageFilesAsync, design step 7). Saved at once: the open has already
+            // rewritten the database itself, so a later start can't tell any more.
+            WriteMeta(MetaFilesReencryptPending, true);
+            _file.Flush();
+        }
 
         // Once all bodies have been compressed (see CompressExistingBodies), the next start gives
         // the space they used back. Must run before any collection is taken from the database.
@@ -1273,6 +1282,53 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
     }
 
     private const string MetaAttachmentsEncrypted = "AttachmentsEncryptedV1";
+    private const string MetaFilesReencryptPending = "FilesReencryptPending";
+
+    /// <summary>
+    /// After a restore, rewrites every message file (text and attachments) that is still under a
+    /// retired key under this device's key (claude/design-mail-body-files.md, step 7): a file may
+    /// not be opened for years, and only the 3 most recent retired keys are kept. Runs only when a
+    /// restore marked it (the mail file opened with a retired key, or a merge brought attachments);
+    /// returns the number of files checked (0 when nothing was pending). Reading a file under a
+    /// retired key rewrites it (<see cref="EncryptedBlobFile.Read"/>); one already under the current
+    /// key is only read. Interrupted, it starts over at the next start (files done are quick).
+    /// </summary>
+    public async Task<int> ReencryptMessageFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
+    {
+        if (!ReadMeta(MetaFilesReencryptPending))
+            return 0;
+        const int batchSize = 50;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var files = await Task.Run(() => new[] { _bodiesRoot, _attachmentsRoot }
+            .Where(Directory.Exists)
+            .SelectMany(root => Directory.EnumerateFiles(root, "*.cora", SearchOption.AllDirectories))
+            .ToList(), cancellationToken).ConfigureAwait(false);
+        for (var start = 0; start < files.Count; start += batchSize)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var batch = files.Skip(start).Take(batchSize).ToList();
+            await Task.Run(() =>
+            {
+                foreach (var file in batch)
+                {
+                    try
+                    {
+                        Cora.Wipe(EncryptedBlobFile.Read(file));
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Deleted meanwhile, or in use: an unreadable file is fetched again when opened.
+                    }
+                }
+            }, cancellationToken).ConfigureAwait(false);
+            if (waitForQuiet is not null && start + batchSize < files.Count)
+                await waitForQuiet().ConfigureAwait(false);
+        }
+
+        WriteMeta(MetaFilesReencryptPending, false);
+        System.Diagnostics.Debug.WriteLine($"[MailSync] checked {files.Count} message files for this device's key in {clock.ElapsedMilliseconds} ms");
+        return files.Count;
+    }
 
     /// <summary>
     /// The current location of a cached attachment. Paths are saved in full, but iOS gives the app
@@ -1377,6 +1433,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 return 0;
 
             var added = 0;
+            var restoredAttachments = false;
             using (var pending = EncryptedLiteDbFile.Open(pendingPath))
             {
                 var bodies = pending.Database.GetCollection<MessageBodyDoc>(BodiesCollection);
@@ -1411,7 +1468,10 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                     if (bodies.FindById(summary.Id) is { } body)
                     {
                         foreach (var attachment in body.Attachments)
+                        {
                             attachment.CachePath = RestoreAttachment(attachment.CachePath, pendingAttachmentsDirectory);
+                            restoredAttachments |= attachment.CachePath.Length > 0;
+                        }
                         // The archive holds the text in the row; here it goes into its own file (step 6).
                         body.BodyFile = null;
                         var textZ = body.TextBodyZ ?? PackText(body.TextBody);
@@ -1434,6 +1494,10 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                         _customFolders.Insert(custom);
                 }
             }
+
+            // Encrypted attachments came along as they were, under the backup's key (step 7).
+            if (restoredAttachments)
+                WriteMeta(MetaFilesReencryptPending, true);
 
             // The pending file goes only after this: an interrupted merge runs again at the next
             // start, and what it already added is skipped.
