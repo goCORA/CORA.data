@@ -84,6 +84,45 @@ public class MailKitEmailService : IEmailService
     {
         _syncStore = syncStore;
         _blacklistStore = blacklistStore;
+        _ = Task.Run(DeleteEarlierTempFolders);
+    }
+
+    // Downloaded messages and decoded attachments pass through plain temporary files before they
+    // are saved encrypted. They go into goCORA's own folder, one subfolder per run of the app, so
+    // anything a closed or killed run left behind is deleted at the next start (never this run's
+    // files, which may be in use).
+    private static readonly string TempRoot = Path.Combine(Path.GetTempPath(), "gocora-mail");
+    private static readonly string RunTempFolder = Path.Combine(TempRoot, Guid.NewGuid().ToString("N"));
+
+    private static string NewTempFile()
+    {
+        Directory.CreateDirectory(RunTempFolder);
+        return Path.Combine(RunTempFolder, Guid.NewGuid().ToString("N") + ".tmp");
+    }
+
+    private static void DeleteEarlierTempFolders()
+    {
+        try
+        {
+            if (!Directory.Exists(TempRoot))
+                return;
+            foreach (var dir in Directory.EnumerateDirectories(TempRoot))
+            {
+                if (string.Equals(dir, RunTempFolder, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                try
+                {
+                    Directory.Delete(dir, recursive: true);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // Another goCORA window still using it (Windows): tried again next start.
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
     }
 
     /// <summary>Raised whenever folder metadata (counts/unread) may have changed.</summary>
@@ -1365,24 +1404,21 @@ public class MailKitEmailService : IEmailService
                 }
 
                 // A batch, then the plan again: Keep all mail may have changed, mail come or gone.
-                foreach (var uid in pending.Take(50))
+                var stats = new BodyFillStats();
+                try
                 {
-                    await WaitForQuietAsync().ConfigureAwait(false);
-                    if (!_accounts.Contains(account) || !MayFill(account, key) || !MaySaveBodies())
+                    var goOn = await SaveBodiesBatchedAsync(account, key, folder!, accountKey, folderName, pending.Take(50).ToList(),
+                        skipped, stats, () =>
+                        {
+                            saved++;
+                            MailDownloadProgress?.Invoke(this, new MailDownloadStatus(accountKey, folderName, Math.Min(saved, total), total));
+                        }).ConfigureAwait(false);
+                    if (!goOn)
                         return;
-                    try
-                    {
-                        if (!await SaveBodyAsync(folder!, accountKey, folderName, new UniqueId(uid), CancellationToken.None)
-                                .ConfigureAwait(false))
-                            skipped.Add(uid.ToString());
-                    }
-                    catch (Exception ex) when (ex is not ServiceNotConnectedException and not IOException)
-                    {
-                        System.Diagnostics.Debug.WriteLine($"[BodyFill] {folderName} UID {uid}: {ex.Message}");
-                        skipped.Add(uid.ToString());
-                    }
-                    saved++;
-                    MailDownloadProgress?.Invoke(this, new MailDownloadStatus(accountKey, folderName, Math.Min(saved, total), total));
+                }
+                finally
+                {
+                    stats.Log(folderName);
                 }
             }
         }
@@ -1410,8 +1446,10 @@ public class MailKitEmailService : IEmailService
     /// server part, fetched when opened). False when the server no longer has it.
     /// </summary>
     private async Task<bool> SaveBodyAsync(
-        IMailFolder folder, string accountKey, string folderName, UniqueId uid, CancellationToken cancellationToken)
+        IMailFolder folder, string accountKey, string folderName, UniqueId uid, CancellationToken cancellationToken,
+        BodyFillStats? stats = null)
     {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var info = (await folder.FetchAsync(new[] { uid },
                 MessageSummaryItems.UniqueId | MessageSummaryItems.Size | MessageSummaryItems.BodyStructure | MessageSummaryItems.Envelope,
                 cancellationToken).ConfigureAwait(false))
@@ -1425,7 +1463,7 @@ public class MailKitEmailService : IEmailService
         {
             // Through a temporary file, parsed with its content left in the file: far less memory
             // per message than parsing it in memory (Android stutter, Joe 2026-11-28).
-            var temp = Path.GetTempFileName();
+            var temp = NewTempFile();
             try
             {
                 try
@@ -1438,9 +1476,9 @@ public class MailKitEmailService : IEmailService
                 {
                     return false;
                 }
-                await using var file = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using var mime = await MimeMessage.LoadAsync(file, persistent: true, cancellationToken).ConfigureAwait(false);
-                body = await BodyFromMimeAsync(mime, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
+                stats?.Server(started);
+                started = System.Diagnostics.Stopwatch.GetTimestamp();
+                body = await BodyFromFileAsync(temp, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
@@ -1457,11 +1495,259 @@ public class MailKitEmailService : IEmailService
         else
         {
             body = await BodyFromPartsAsync(folder, info, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
+            stats?.Server(started);   // a big message: its parts, small attachments included
+            started = System.Diagnostics.Stopwatch.GetTimestamp();
         }
 
         // IMAP: also on the server, so the text goes into its own file (claude/design-mail-body-files.md).
         await _syncStore.UpsertBodyAsync(accountKey, folderName, uidl, body, cancellationToken, inOwnFile: true).ConfigureAwait(false);
+        stats?.Saved(started, info.Size ?? 0);
         return true;
+    }
+
+    // A whole message downloaded into a temporary file, parsed with its content left in the file.
+    private async Task<StoredMailBody> BodyFromFileAsync(
+        string temp, string accountKey, string folderName, string uidl, CancellationToken cancellationToken)
+    {
+        await using var file = new FileStream(temp, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var mime = await MimeMessage.LoadAsync(file, persistent: true, cancellationToken).ConfigureAwait(false);
+        return await BodyFromMimeAsync(mime, accountKey, folderName, uidl, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Batched background downloads (Joe 2026-11-29: ~400 ms of server waiting per message on
+    // piev.com, two trips each). One trip for the sizes and structure of the whole plan; then small
+    // messages are asked for in batches and received straight into temporary files (cheap, may
+    // continue while the user touches the screen); the heavy part (reading each message apart,
+    // encrypting, the database) runs one message at a time with the pause check before each, as
+    // before. Big or unsized messages take the one-at-a-time path. A batch the server refuses is
+    // done one at a time. Messages must stay unread on the server (MailKit's GetStream(s) ask with
+    // BODY.PEEK): the first thing to check when testing.
+    private const int DownloadBatchMessages = 15;
+    private const long DownloadBatchBytes = 2L * 1024 * 1024;
+
+    // False when the fill should stop: the folder left the screen, the account went, or saving
+    // isn't allowed any more (a phone off Wi-Fi).
+    private async Task<bool> SaveBodiesBatchedAsync(
+        MailAccount account, string key, IMailFolder folder, string accountKey, string folderName,
+        IReadOnlyList<uint> plan, HashSet<string> skipped, BodyFillStats stats, Action done)
+    {
+        bool MayGoOn() => _accounts.Contains(account) && MayFill(account, key) && MaySaveBodies();
+
+        async Task<bool> QuietAsync()
+        {
+            var since = System.Diagnostics.Stopwatch.GetTimestamp();
+            await WaitForQuietAsync().ConfigureAwait(false);
+            stats.WaitedTicks += System.Diagnostics.Stopwatch.GetTimestamp() - since;
+            return MayGoOn();
+        }
+
+        async Task SaveOneAsync(UniqueId uid)
+        {
+            try
+            {
+                if (!await SaveBodyAsync(folder, accountKey, folderName, uid, CancellationToken.None, stats).ConfigureAwait(false))
+                    skipped.Add(uid.Id.ToString());
+            }
+            catch (Exception ex) when (ex is not ServiceNotConnectedException and not IOException)
+            {
+                System.Diagnostics.Debug.WriteLine($"[BodyFill] {folderName} UID {uid.Id}: {ex.Message}");
+                skipped.Add(uid.Id.ToString());
+            }
+            done();
+        }
+
+        var infos = new Dictionary<uint, IMessageSummary>();
+        var batch = new List<UniqueId>();
+        long batchBytes = 0;
+
+        async Task<bool> ReceiveAndSaveAsync()
+        {
+            if (batch.Count == 0)
+                return true;
+            var current = batch.ToList();
+            batch.Clear();
+            batchBytes = 0;
+
+            var received = new Dictionary<uint, string>();
+            try
+            {
+                if (!await QuietAsync().ConfigureAwait(false))
+                    return false;
+                var oneAtATime = folder is not ImapFolder;
+                if (folder is ImapFolder imapFolder)
+                {
+                    var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    long heldTicks = 0;
+                    try
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[BodyFill] {folderName}: receiving {current.Count} messages ({current.Sum(u => (long)(infos[u.Id].Size ?? 0)) / 1048576.0:F1} MB)");
+                        await imapFolder.GetStreamsAsync(current, async (_, _, uid, stream, ct) =>
+                        {
+                            // A touch holds the receiving too, message by message (Joe 2026-11-29:
+                            // scrolling was bad again on Android). The server's data waits meanwhile.
+                            var held = System.Diagnostics.Stopwatch.GetTimestamp();
+                            await WaitForQuietAsync().ConfigureAwait(false);
+                            held = System.Diagnostics.Stopwatch.GetTimestamp() - held;
+                            stats.WaitedTicks += held;
+                            heldTicks += held;
+                            // Only a message received in full is kept: a cut-off one is thrown away.
+                            var temp = NewTempFile();
+                            try
+                            {
+                                await using var file = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None);
+                                await stream.CopyToAsync(file, ct).ConfigureAwait(false);
+                            }
+                            catch
+                            {
+                                TryDeleteTemp(temp);
+                                throw;
+                            }
+                            received[uid.Id] = temp;
+                        }, CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch (Exception ex) when (ex is not ServiceNotConnectedException and not IOException and not OperationCanceledException)
+                    {
+                        System.Diagnostics.Debug.WriteLine(
+                            $"[BodyFill] {folderName}: a batch of {current.Count} failed ({ex.GetType().Name}: {ex.Message}); one at a time");
+                        oneAtATime = true;
+                    }
+                    stats.ServerTicks += System.Diagnostics.Stopwatch.GetTimestamp() - started - heldTicks;
+                }
+
+                foreach (var uid in current)
+                {
+                    if (!await QuietAsync().ConfigureAwait(false))
+                        return false;
+                    if (received.Remove(uid.Id, out var temp))
+                    {
+                        var savedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                        var uidl = uid.Id.ToString();
+                        try
+                        {
+                            var body = await BodyFromFileAsync(temp, accountKey, folderName, uidl, CancellationToken.None).ConfigureAwait(false);
+                            await _syncStore.UpsertBodyAsync(accountKey, folderName, uidl, body, CancellationToken.None, inOwnFile: true)
+                                .ConfigureAwait(false);
+                            stats.Saved(savedAt, infos[uid.Id].Size ?? 0);
+                        }
+                        catch (Exception ex) when (ex is not ServiceNotConnectedException and not IOException)
+                        {
+                            System.Diagnostics.Debug.WriteLine($"[BodyFill] {folderName} UID {uid.Id}: {ex.Message}");
+                            skipped.Add(uidl);
+                        }
+                        finally
+                        {
+                            TryDeleteTemp(temp);
+                        }
+                        done();
+                    }
+                    else if (oneAtATime)
+                    {
+                        await SaveOneAsync(uid).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        skipped.Add(uid.Id.ToString());   // the server sent nothing for it: gone meanwhile
+                        done();
+                    }
+                }
+                return true;
+            }
+            finally
+            {
+                foreach (var temp in received.Values)
+                    TryDeleteTemp(temp);
+            }
+        }
+
+        // A batch's worth at a time: its sizes and structure (one trip, a small answer to read),
+        // then in plan order small messages together, a big or unsized one alone the way it was.
+        foreach (var chunk in plan.Chunk(DownloadBatchMessages))
+        {
+            if (!await QuietAsync().ConfigureAwait(false))
+                return false;
+            var uids = chunk.Select(u => new UniqueId(u)).ToList();
+            var asked = System.Diagnostics.Stopwatch.GetTimestamp();
+            infos.Clear();
+            foreach (var item in await folder.FetchAsync(uids,
+                         MessageSummaryItems.UniqueId | MessageSummaryItems.Size | MessageSummaryItems.BodyStructure | MessageSummaryItems.Envelope,
+                         CancellationToken.None).ConfigureAwait(false))
+                infos[item.UniqueId.Id] = item;
+            stats.Server(asked);
+
+            foreach (var uid in uids)
+            {
+                if (!infos.TryGetValue(uid.Id, out var info))
+                {
+                    skipped.Add(uid.Id.ToString());   // no longer on the server
+                    done();
+                    continue;
+                }
+                if (info.Size is not { } size || (info.Body is not null && size > WholeMessageMaxBytes))
+                {
+                    if (!await ReceiveAndSaveAsync().ConfigureAwait(false) || !await QuietAsync().ConfigureAwait(false))
+                        return false;
+                    await SaveOneAsync(uid).ConfigureAwait(false);
+                    continue;
+                }
+                if (batch.Count > 0 && batchBytes + size > DownloadBatchBytes)
+                {
+                    if (!await ReceiveAndSaveAsync().ConfigureAwait(false))
+                        return false;
+                }
+                batch.Add(uid);
+                batchBytes += size;
+            }
+            if (!await ReceiveAndSaveAsync().ConfigureAwait(false))
+                return false;
+        }
+        return true;
+    }
+
+    private static void TryDeleteTemp(string temp)
+    {
+        try
+        {
+            File.Delete(temp);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // This run's folder; deleted at the next start.
+        }
+    }
+
+    // Debug timing of one background batch (claude/handoff-2026-11-29-body-files-steps-6-8.md): how
+    // much is waiting for the server versus saving, before deciding on batched downloads.
+    private sealed class BodyFillStats
+    {
+        public long ServerTicks;
+        public long SavingTicks;
+        public long WaitedTicks;
+        public long Bytes;
+        public int Messages;
+        private readonly long _started = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        public void Server(long since) => ServerTicks += System.Diagnostics.Stopwatch.GetTimestamp() - since;
+
+        public void Saved(long since, uint size)
+        {
+            SavingTicks += System.Diagnostics.Stopwatch.GetTimestamp() - since;
+            Bytes += size;
+            Messages++;
+        }
+
+        private static string Seconds(long ticks) => (ticks / (double)System.Diagnostics.Stopwatch.Frequency).ToString("F1");
+
+        public void Log(string folderName)
+        {
+            if (Messages == 0)
+                return;
+            var total = System.Diagnostics.Stopwatch.GetTimestamp() - _started;
+            System.Diagnostics.Debug.WriteLine(
+                $"[BodyFill] {folderName}: {Messages} messages, {Bytes / 1048576.0:F1} MB in {Seconds(total)} s " +
+                $"(server {Seconds(ServerTicks)} s, saving {Seconds(SavingTicks)} s, paused {Seconds(WaitedTicks)} s; " +
+                $"{ServerTicks / (double)System.Diagnostics.Stopwatch.Frequency * 1000 / Messages:F0} ms server per message)");
+        }
     }
 
     private async Task<StoredMailBody> BodyFromMimeAsync(
@@ -1557,7 +1843,7 @@ public class MailKitEmailService : IEmailService
         MimePart? mimePart, string accountKey, string folderName, string uidl,
         StoredMailAttachment stored, CancellationToken cancellationToken)
     {
-        var temp = Path.GetTempFileName();
+        var temp = NewTempFile();
         try
         {
             await using (var file = new FileStream(temp, FileMode.Create, FileAccess.ReadWrite, FileShare.None))
