@@ -179,7 +179,13 @@ public class LocalMailArchiveTests : IDisposable
         Assert.Equal(1, await to.MergeLocalMailAsync(Path.Combine(b, StoreFiles.PendingLocalMail), Path.Combine(b, StoreFiles.PendingMailAttachments)));
         var attachment = Assert.Single((await to.GetBodyAsync(Pop, "Inbox", "p1"))!.Attachments);
         Assert.StartsWith(Path.Combine(b, StoreFiles.AttachmentsDirectory), attachment.CachePath);
-        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(attachment.CachePath));
+        // Saved encrypted since 2026-11-29 (claude/design-mail-body-files.md, step 5): the file on
+        // disk isn't the attachment; goCORA reads it back decrypted.
+        Assert.NotEqual(new byte[] { 1, 2, 3 }, File.ReadAllBytes(attachment.CachePath));
+        using var read = new MemoryStream();
+        using (var opened = to.OpenAttachment(attachment.CachePath))
+            opened.CopyTo(read);
+        Assert.Equal(new byte[] { 1, 2, 3 }, read.ToArray());
         Assert.False(Directory.Exists(Path.Combine(b, StoreFiles.PendingMailAttachments)));
     }
 
