@@ -189,6 +189,16 @@ public interface IMailSyncStore
     Task<int> SweepOrphanBodyFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
         Task.FromResult(0);
 
+    /// <summary>
+    /// Moves message text saved in the database into its own encrypted files (claude/design-mail-body-files.md,
+    /// step 4), for the rows <paramref name="isServerMail"/> (account key, folder) accepts and that
+    /// aren't marked local-only. 50 at a time; <paramref name="waitForQuiet"/> between batches.
+    /// When anything moved, the database is compacted at the next start. Returns how many moved.
+    /// </summary>
+    Task<int> MoveBodiesIntoFilesAsync(
+        Func<string, string, bool> isServerMail, Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
     /// <summary>How many messages are cached for the given account/folder.</summary>
     async Task<int> CountCachedAsync(
         string accountKey, string folderFullName, CancellationToken cancellationToken = default) =>

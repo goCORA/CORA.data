@@ -336,6 +336,42 @@ public class SyncStoresTests : IDisposable
     }
 
     [Fact]
+    public async Task Move_PutsServerMailIntoFiles_LeavesTheRest_AndEveryMessageStillOpens()
+    {
+        var stores = await OpenAsync();
+        var mail = stores.MailSync;
+        // Saved the old way: text in the database.
+        var imap = Enumerable.Range(1, 120).Select(i => Mail(i.ToString(), (uint)i, $"<i{i}@x>")).ToList();
+        await mail.UpsertAsync("a@x.com", "INBOX", imap);
+        foreach (var m in imap)
+            await mail.UpsertBodyAsync("a@x.com", "INBOX", m.Uidl, new StoredMailBody { TextBody = "imap " + m.Uidl, HtmlBody = "<p>" + m.Uidl + "</p>" });
+        await mail.UpsertAsync("a@x.com", "Sent", [Mail("s1", 1, "<s1@x>")]);
+        await mail.UpsertBodyAsync("a@x.com", "Sent", "s1", new StoredMailBody { TextBody = "sent copy" });
+        await mail.UpsertAsync("pop@x.com", "INBOX", [Mail("p1", 1, "<p1@x>")]);
+        await mail.UpsertBodyAsync("pop@x.com", "INBOX", "p1", new StoredMailBody { TextBody = "pop mail" });
+        var waits = 0;
+
+        var moved = await mail.MoveBodiesIntoFilesAsync(
+            (account, folder) => account == "a@x.com" && folder != "Sent",
+            () => { waits++; return Task.CompletedTask; });
+
+        Assert.Equal(120, moved);
+        Assert.Equal(120, BodyFiles().Length);
+        Assert.Equal(2, waits);   // between the three batches of 50
+        Assert.Equal("imap 7", (await mail.GetBodyAsync("a@x.com", "INBOX", "7"))?.TextBody);
+        Assert.Equal("<p>120</p>", (await mail.GetBodyAsync("a@x.com", "INBOX", "120"))?.HtmlBody);
+        Assert.Equal("sent copy", (await mail.GetBodyAsync("a@x.com", "Sent", "s1"))?.TextBody);
+        Assert.Equal("pop mail", (await mail.GetBodyAsync("pop@x.com", "INBOX", "p1"))?.TextBody);
+
+        Assert.Equal(0, await mail.MoveBodiesIntoFilesAsync((account, folder) => account == "a@x.com" && folder != "Sent"));   // nothing left to move
+
+        // Reopened (and compacted at that start): everything still opens.
+        var reopened = (await OpenAsync()).MailSync;
+        Assert.Equal("imap 99", (await reopened.GetBodyAsync("a@x.com", "INBOX", "99"))?.TextBody);
+        Assert.Equal("pop mail", (await reopened.GetBodyAsync("pop@x.com", "INBOX", "p1"))?.TextBody);
+    }
+
+    [Fact]
     public async Task Sweep_DeletesOnlyOldFilesNoMessagePointsTo()
     {
         var mail = (await OpenAsync()).MailSync;

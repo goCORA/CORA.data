@@ -53,8 +53,9 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 // (it is named after the store file).
                 if (File.Exists(path))
                     File.Copy(path, compactBackup, overwrite: true);
+                var compactClock = System.Diagnostics.Stopwatch.StartNew();
                 var (before, after) = _file.Compact();
-                System.Diagnostics.Debug.WriteLine($"[MailSync] compacted {before / 1048576.0:F1} MB -> {after / 1048576.0:F1} MB");
+                System.Diagnostics.Debug.WriteLine($"[MailSync] compacted {before / 1048576.0:F1} MB -> {after / 1048576.0:F1} MB in {compactClock.ElapsedMilliseconds} ms");
                 WriteMeta(MetaCompactPending, false);
             }
             catch (Exception ex)
@@ -973,6 +974,61 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         {
             Cora.Wipe(bytes);
         }
+    }
+
+    public async Task<int> MoveBodiesIntoFilesAsync(
+        Func<string, string, bool> isServerMail, Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(isServerMail);
+        const int batchSize = 50;
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var moved = 0;
+        var lastId = string.Empty;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var after = lastId;
+            var (movedHere, last, count) = await Task.Run(() =>
+            {
+                // Rows still holding their text, in id order from where the last batch stopped
+                // (rows that stay, such as POP3 mail, are passed over, not read again).
+                var batch = _bodies.Query()
+                    .Where(Query.EQ(nameof(MessageBodyDoc.BodyFile), BsonValue.Null))
+                    .Where(Query.GT("_id", after))
+                    .OrderBy(b => b.Id)
+                    .Limit(batchSize)
+                    .ToList();
+                var n = 0;
+                foreach (var doc in batch)
+                {
+                    if (!isServerMail(doc.AccountKey, doc.FolderName))
+                        continue;
+                    if (_summaries.FindById(doc.Id) is { IsLocalOnly: true })
+                        continue;
+                    var textZ = doc.TextBodyZ ?? PackText(doc.TextBody);
+                    var htmlZ = doc.HtmlBodyZ ?? PackText(doc.HtmlBody);
+                    if (textZ is null && htmlZ is null)
+                        continue;
+                    // File first, then the row without its text (WriteBodyFile clears it).
+                    WriteBodyFile(doc, textZ, htmlZ);
+                    _bodies.Update(doc);
+                    n++;
+                }
+                return (n, batch.Count > 0 ? batch[^1].Id : after, batch.Count);
+            }, cancellationToken).ConfigureAwait(false);
+
+            moved += movedHere;
+            lastId = last;
+            if (count < batchSize)
+                break;
+            if (waitForQuiet is not null)
+                await waitForQuiet().ConfigureAwait(false);
+        }
+
+        if (moved > 0)
+            WriteMeta(MetaCompactPending, true);   // the space is given back at the next start
+        System.Diagnostics.Debug.WriteLine($"[MailSync] moved {moved} saved messages into their own files in {clock.ElapsedMilliseconds} ms");
+        return moved;
     }
 
     // Files younger than this are left alone by the sweep: a body file is written before its row.

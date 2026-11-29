@@ -96,6 +96,13 @@ public interface IEmailService
         throw new NotSupportedException();
 
     /// <summary>
+    /// Moves saved text of mail that is also on the server (IMAP, not goCORA's own Sent or "From
+    /// POP3") out of the database into its own encrypted files (claude/design-mail-body-files.md, step 4).
+    /// </summary>
+    Task<int> MoveSavedMailIntoFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default) =>
+        Task.FromResult(0);
+
+    /// <summary>
     /// Registers an account without validating server connectivity.
     /// Use when credentials are saved manually and a live connection is not required.
     /// </summary>

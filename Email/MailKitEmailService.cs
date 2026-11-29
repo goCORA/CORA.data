@@ -189,6 +189,20 @@ public class MailKitEmailService : IEmailService
         CurrentAccount = account;
     }
 
+    public Task<int> MoveSavedMailIntoFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
+    {
+        // IMAP accounts on this device now; POP3 mail and device-only folders stay in the database
+        // until backups carry the files (design step 6).
+        var imapAccounts = _accounts.ToList()
+            .Where(a => !a.IsPop3)
+            .Select(AccountKey)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        return _syncStore.MoveBodiesIntoFilesAsync(
+            (accountKey, folder) => imapAccounts.Contains(accountKey) && !IsLocalFolderName(folder),
+            waitForQuiet,
+            cancellationToken);
+    }
+
     public async Task ChangePasswordAsync(MailAccount account, string newPassword, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(account);
