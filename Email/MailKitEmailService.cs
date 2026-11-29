@@ -226,6 +226,43 @@ public class MailKitEmailService : IEmailService
             _accounts.Add(account);
 
         CurrentAccount = account;
+        ListFoldersIfNeverListed(account);
+    }
+
+    // A mail account on this device whose folders were never listed here (added by sync, on the
+    // Accounts page, or at start-up after a restore) gets them listed in the background, so the side
+    // menu shows them at once instead of "Loading folders…" when the account is first opened
+    // (Joe 2026-11-29). One account at a time, after the touch pause; an account already listed
+    // (its folders are saved) costs nothing, so start-up doesn't list every account again. Skipped
+    // until the account can sign in: a synced password account whose password hasn't arrived yet,
+    // or a Microsoft account not signed in on this device. Failures are only logged: the menu still
+    // lists the folders when the account is opened.
+    private readonly SemaphoreSlim _firstListingGate = new(1, 1);
+
+    private void ListFoldersIfNeverListed(MailAccount account)
+    {
+        if (account.IsOAuth ? string.IsNullOrEmpty(account.RefreshToken) : string.IsNullOrEmpty(account.Password))
+            return;
+        _ = Task.Run(async () =>
+        {
+            await _firstListingGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await WaitForQuietAsync().ConfigureAwait(false);
+                if (!_accounts.Contains(account) || (await GetCachedFoldersAsync(account).ConfigureAwait(false)).Count > 0)
+                    return;
+                var folders = await GetFoldersAsync(account).ConfigureAwait(false);
+                System.Diagnostics.Debug.WriteLine($"[Folders] {AccountKey(account)} is new here: {folders.Count} folders listed ahead");
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[Folders] listing ahead for {AccountKey(account)} failed: {ex.GetType().Name}: {ex.Message}");
+            }
+            finally
+            {
+                _firstListingGate.Release();
+            }
+        });
     }
 
     public Task<int> MoveSavedMailIntoFilesAsync(Func<Task>? waitForQuiet = null, CancellationToken cancellationToken = default)
@@ -284,6 +321,7 @@ public class MailKitEmailService : IEmailService
         _accounts.Add(account);
         CurrentAccount ??= account;
         AccountsChanged?.Invoke(this, EventArgs.Empty);
+        ListFoldersIfNeverListed(account);
     }
 
     public void AddAccount(MailAccount account, int position)
@@ -294,6 +332,7 @@ public class MailKitEmailService : IEmailService
         _accounts.Insert(Math.Clamp(position, 0, _accounts.Count), account);
         CurrentAccount ??= account;
         AccountsChanged?.Invoke(this, EventArgs.Empty);
+        ListFoldersIfNeverListed(account);
     }
 
     public void SignOut()
