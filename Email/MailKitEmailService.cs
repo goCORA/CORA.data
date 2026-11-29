@@ -604,7 +604,26 @@ public class MailKitEmailService : IEmailService
 
         var result = new List<MailFolderInfo>();
         var personal = imap.GetFolder(imap.PersonalNamespaces[0]);
-        var folders = await personal.GetSubfoldersAsync(false, cancellationToken).ConfigureAwait(false);
+        // Servers with LIST-STATUS (RFC 5819) send every folder's counts with the listing itself: one
+        // round trip instead of one STATUS per folder (Joe 2026-11-29: Gmail's 23 folders took
+        // 8-11 s). Without it the listing is asked for names only, as before, so the names can be
+        // saved first and the counts follow one folder at a time.
+        var listStatus = imap.Capabilities.HasFlag(ImapCapabilities.ListStatus);
+        var countsWithListing = new Dictionary<string, (int Total, int Unread)>(StringComparer.OrdinalIgnoreCase);
+        async Task<IList<IMailFolder>> ListAsync(IMailFolder parent)
+        {
+            if (!listStatus)
+                return await parent.GetSubfoldersAsync(false, cancellationToken).ConfigureAwait(false);
+            var listed = await parent.GetSubfoldersAsync(StatusItems.Count | StatusItems.Unread, false, cancellationToken)
+                .ConfigureAwait(false);
+            foreach (var f in listed)
+            {
+                if ((f.Attributes & (FolderAttributes.NonExistent | FolderAttributes.NoSelect)) == 0)
+                    countsWithListing[f.FullName] = (f.Count, f.Unread);
+            }
+            return listed;
+        }
+        var folders = await ListAsync(personal).ConfigureAwait(false);
 
         // Ensure the Inbox is present and listed first.
         var ordered = new List<IMailFolder> { imap.Inbox };
@@ -624,7 +643,7 @@ public class MailKitEmailService : IEmailService
         {
             try
             {
-                var children = await container.GetSubfoldersAsync(false, cancellationToken).ConfigureAwait(false);
+                var children = await ListAsync(container).ConfigureAwait(false);
                 foreach (var child in children)
                 {
                     System.Diagnostics.Debug.WriteLine($"[Folders] {container.FullName} / {child.FullName} attrs={child.Attributes}");
@@ -704,15 +723,20 @@ public class MailKitEmailService : IEmailService
                 continue;
             try
             {
-                // STATUS gives the counts in one round trip, without selecting the folder
-                // (an open + close costs two, and makes the server prepare the whole folder).
-                await folder.StatusAsync(StatusItems.Count | StatusItems.Unread, cancellationToken).ConfigureAwait(false);
+                // Counts that came with the listing (LIST-STATUS); otherwise STATUS gives them in one
+                // round trip, without selecting the folder (an open + close costs two, and makes the
+                // server prepare the whole folder).
+                if (!countsWithListing.TryGetValue(folder.FullName, out var counts))
+                {
+                    await folder.StatusAsync(StatusItems.Count | StatusItems.Unread, cancellationToken).ConfigureAwait(false);
+                    counts = (folder.Count, folder.Unread);
+                }
                 result.Add(new MailFolderInfo
                 {
                     FullName = folder.FullName,
                     Name = folder.Name,
-                    Total = folder.Count,
-                    Unread = folder.Unread,
+                    Total = counts.Total,
+                    Unread = counts.Unread,
                     IsJunk = junkFolder is not null
                         && folder.FullName.Equals(junkFolder.FullName, StringComparison.OrdinalIgnoreCase),
                 });
@@ -724,6 +748,9 @@ public class MailKitEmailService : IEmailService
             }
         }
 
+        System.Diagnostics.Debug.WriteLine(listStatus
+            ? $"[Folders] {namesKey}: counts for {countsWithListing.Count} folders came with the listing (LIST-STATUS)"
+            : $"[Folders] {namesKey}: the server has no LIST-STATUS, counts asked one folder at a time");
         await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
 
         // The IMAP server's own Sent-mail folder (name varies by provider and is often not
