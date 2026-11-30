@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using MimeKit;
 
 namespace CORA.Data.Email;
 
@@ -22,6 +23,27 @@ public class EmailSummary : INotifyPropertyChanged
 
     /// <summary>The person a list row shows: the sender, or the recipient of sent mail.</summary>
     public string Party => string.IsNullOrEmpty(To) ? From : To;
+
+    /// <summary>
+    /// <see cref="Party"/> as a person reads it: the names only ("OneDrive", not
+    /// <c>"OneDrive" &lt;no-reply@onedrive.com&gt;</c>), the address where there is no name.
+    /// </summary>
+    public string PartyDisplay => DisplayNames(Party);
+
+    /// <summary>
+    /// "Name &lt;address&gt;" (one or several, comma-separated) to "Name" / "address": quotes and
+    /// encoding removed. Anything that doesn't parse as addresses is returned as it is.
+    /// </summary>
+    public static string DisplayNames(string header)
+    {
+        if (string.IsNullOrWhiteSpace(header) || !InternetAddressList.TryParse(header, out var list) || list.Count == 0)
+            return header ?? string.Empty;
+        var names = list.Mailboxes
+            .Select(m => string.IsNullOrWhiteSpace(m.Name) ? m.Address : m.Name.Trim())
+            .Where(n => !string.IsNullOrEmpty(n))
+            .ToList();
+        return names.Count > 0 ? string.Join(", ", names) : header;
+    }
 
     public string Subject { get; set; } = string.Empty;
     public DateTimeOffset Date { get; set; }
