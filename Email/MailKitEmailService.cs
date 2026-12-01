@@ -429,6 +429,45 @@ public class MailKitEmailService : IEmailService
         return picked is null ? null : byName[picked.FullName].Folder;
     }
 
+    /// <summary>
+    /// The server's deleted-items folder: the one flagged SPECIAL-USE \Trash, else a top-level folder
+    /// with a usual name (<see cref="TrashFolderNames"/>). Null when there is none.
+    /// </summary>
+    private static async Task<IMailFolder?> FindTrashFolderAsync(ImapClient imap, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var special = imap.GetFolder(SpecialFolder.Trash);
+            if (special is not null)
+                return special;
+        }
+        catch (Exception ex)
+        {
+            // Servers without SPECIAL-USE (or XLIST) can't answer; the name list takes over.
+            System.Diagnostics.Debug.WriteLine($"[Folders] no special-use Trash folder: {ex.Message}");
+        }
+        var personal = imap.GetFolder(imap.PersonalNamespaces[0]);
+        var topLevel = await personal.GetSubfoldersAsync(false, cancellationToken).ConfigureAwait(false);
+        return topLevel.FirstOrDefault(f => TrashFolderNames.IsTrashName(f.Name));
+    }
+
+    /// <summary>
+    /// Deletes messages from an open IMAP folder (Joe 2026-12-01): moved to the server's deleted-items
+    /// folder, like other mail apps and webmail; permanent (\Deleted + EXPUNGE) only for messages
+    /// already in that folder, or when the server has none.
+    /// </summary>
+    private static async Task DeleteOrMoveToTrashAsync(ImapClient imap, IMailFolder folder, IList<UniqueId> uids, CancellationToken cancellationToken)
+    {
+        var trash = await FindTrashFolderAsync(imap, cancellationToken).ConfigureAwait(false);
+        if (trash is not null && !trash.FullName.Equals(folder.FullName, StringComparison.OrdinalIgnoreCase))
+        {
+            await folder.MoveToAsync(uids, trash, cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await folder.AddFlagsAsync(uids, MessageFlags.Deleted, true, cancellationToken).ConfigureAwait(false);
+        await folder.ExpungeAsync(cancellationToken).ConfigureAwait(false);
+    }
+
     private static IMailFolder? TryGetSpecialJunkFolder(ImapClient imap)
     {
         try
@@ -2597,9 +2636,7 @@ public class MailKitEmailService : IEmailService
         var folder = await OpenFolderAsync(imap, folderFullName, FolderAccess.ReadWrite, cancellationToken)
             .ConfigureAwait(false);
 
-        await folder.AddFlagsAsync(new UniqueId(uid), MessageFlags.Deleted, true, cancellationToken)
-            .ConfigureAwait(false);
-        await folder.ExpungeAsync(cancellationToken).ConfigureAwait(false);
+        await DeleteOrMoveToTrashAsync(imap, folder, [new UniqueId(uid)], cancellationToken).ConfigureAwait(false);
 
         await folder.CloseAsync(false, cancellationToken).ConfigureAwait(false);
         await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
@@ -2712,9 +2749,7 @@ public class MailKitEmailService : IEmailService
             .ConfigureAwait(false);
 
         var uniqueIds = new UniqueIdSet(uidList.Select(uid => new UniqueId(uid)));
-        await folderImap.AddFlagsAsync(uniqueIds, MessageFlags.Deleted, true, cancellationToken)
-            .ConfigureAwait(false);
-        await folderImap.ExpungeAsync(cancellationToken).ConfigureAwait(false);
+        await DeleteOrMoveToTrashAsync(imap, folderImap, uniqueIds, cancellationToken).ConfigureAwait(false);
 
         await folderImap.CloseAsync(false, cancellationToken).ConfigureAwait(false);
         await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
