@@ -98,17 +98,37 @@ public class SecureMessageFormatTests
       var v3 = new byte[89];
       v3[0] = 3;
       Assert.Equal(SecureMessageFormat.BlockVersion2, SecureMessageFormat.BlockVersionFor(v3));
+      var v4 = new byte[93];
+      v4[0] = 4;
+      Assert.Equal(SecureMessageFormat.BlockVersion3, SecureMessageFormat.BlockVersionFor(v4));
       Assert.Equal(SecureMessageFormat.BlockVersion1, SecureMessageFormat.BlockVersionFor([2, 0, 0]));
       Assert.Equal(SecureMessageFormat.BlockVersion1, SecureMessageFormat.BlockVersionFor([1, 0, 0]));
       Assert.Equal(SecureMessageFormat.BlockVersion1, SecureMessageFormat.BlockVersionFor([]));
    }
 
    [Fact]
+   public void Block_Version_3_Round_Trips_And_Only_It_Is_Current_In_Cora_Lite()
+   {
+      var payload = Enumerable.Range(0, 300).Select(i => (byte)(i * 11)).ToArray();
+      var lite = SecureMessageFormat.Build(KeyId, payload, SecureMessageFormat.BlockVersion3);
+      Assert.True(SecureMessageFormat.TryParse(lite, out var keyId, out _, out var parsed, out var version));
+      Assert.Equal(KeyId, keyId);
+      Assert.Equal(payload, parsed);
+      Assert.Equal(SecureMessageFormat.BlockVersion3, version);
+      var older = SecureMessageFormat.Build(KeyId, payload, SecureMessageFormat.BlockVersion2);
+      Assert.False(SecureMessageFormat.IsOlderFormat(lite, fullCora: false));
+      Assert.True(SecureMessageFormat.IsOlderFormat(older, fullCora: false));
+      Assert.True(SecureMessageFormat.IsOlderFormat(SecureMessageFormat.Build(KeyId, payload), fullCora: false));
+      Assert.False(SecureMessageFormat.IsOlderFormat(older, fullCora: true));
+      Assert.False(SecureMessageFormat.IsOlderFormat("not a secure email", fullCora: false));
+   }
+
+   [Fact]
    public void Unknown_Block_Versions_Are_Refused()
    {
-      Assert.Throws<ArgumentOutOfRangeException>(() => SecureMessageFormat.Build(KeyId, [1], 3));
+      Assert.Throws<ArgumentOutOfRangeException>(() => SecureMessageFormat.Build(KeyId, [1], 4));
       var block = BlockBytes(SecureMessageFormat.Build(KeyId, [1, 2, 3], SecureMessageFormat.BlockVersion2));
-      block[2] = 3;
+      block[2] = 4;
       var body = SecureMessageFormat.BeginMarker + "\r\n" + Convert.ToBase64String(block) + "\r\n" + SecureMessageFormat.EndMarker;
       Assert.False(SecureMessageFormat.TryParse(body, out _, out _));
    }

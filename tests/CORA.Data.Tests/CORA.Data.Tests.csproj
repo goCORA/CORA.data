@@ -46,14 +46,18 @@
     <Compile Include="..\..\..\CORA.App\Services\Tips\TipRotation.cs" Link="App\Linked\TipRotation.cs" />
   </ItemGroup>
 
-  <!-- Rust core: copy the Windows library next to the tests (debug build first, else the release build in dist). -->
+  <!-- Rust core: copy the Windows library next to the tests. The release build in dist (made by
+       build-windows.ps1, the one the app ships, so the same fork as the app) comes first; the debug
+       build in target\debug is only the fallback: a full-CORA cargo test run leaves a full-CORA
+       library there, which a CORA Lite build refuses (as CORA.Core.Tests does). -->
   <PropertyGroup>
-    <CoraRustDll Condition="Exists('..\..\..\CORA.Core_rust\target\debug\cora_core.dll')">..\..\..\CORA.Core_rust\target\debug\cora_core.dll</CoraRustDll>
-    <CoraRustDll Condition="'$(CoraRustDll)' == '' And Exists('..\..\..\CORA.Core_rust\dist\windows\win-x64\cora_core.dll')">..\..\..\CORA.Core_rust\dist\windows\win-x64\cora_core.dll</CoraRustDll>
+    <CoraRustDll Condition="Exists('..\..\..\CORA.Core_rust\dist\windows\win-x64\cora_core.dll')">..\..\..\CORA.Core_rust\dist\windows\win-x64\cora_core.dll</CoraRustDll>
+    <CoraRustDll Condition="'$(CoraRustDll)' == '' And Exists('..\..\..\CORA.Core_rust\target\debug\cora_core.dll')">..\..\..\CORA.Core_rust\target\debug\cora_core.dll</CoraRustDll>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(CoraRustDll)' != ''">
-    <None Include="$(CoraRustDll)" Link="cora_core.dll" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Always: the copy already there may be a newer debug build, which PreserveNewest would keep. -->
+    <None Include="$(CoraRustDll)" Link="cora_core.dll" CopyToOutputDirectory="Always" />
   </ItemGroup>
 
 </Project>

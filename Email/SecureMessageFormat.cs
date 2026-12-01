@@ -17,9 +17,11 @@ namespace CORA.Data.Email;
 /// goCORA's key service finds it from the Key-Id. The Key-Id travels inside the Base64 block (not
 /// encrypted: the recipient needs it before having any key), so a mail program shows only the notice
 /// and one block. Older emails had readable <c>Key-Id:</c> / <c>Sender-Id:</c> lines; they are still read.
-/// Block version 2 (Rust core 0.19.0): the body of a 64-byte message key (key package version 3), i.e.
-/// [2 mup length][mup][wrapped commitment + CORA4]; version 1: a plain CORA4 body (32-byte keys, so also
-/// replies in conversations started before 0.19.0). Use <see cref="BlockVersionFor"/> to pick it.
+/// Block version 3 (CORA Lite, Rust core 0.22.0): the "CLE2" body of a key package version 4 (outer
+/// AES-256-GCM around CORA4, bound to the Key-Id). Version 2 (full CORA, 0.19.0): the body of a key
+/// package version 3, i.e. [2 mup length][mup][wrapped commitment + CORA4]; version 1: a plain CORA4
+/// body (32-byte keys). Use <see cref="BlockVersionFor"/> to pick it. A CORA Lite app reads only
+/// version 3; <see cref="IsOlderFormat"/> tells which emails it can't open.
 /// goCORA finds the encrypted part by the BEGIN/END markers only, so the notice and separator lines
 /// can be reworded later without breaking messages already sent.
 /// </summary>
@@ -37,19 +39,37 @@ public static class SecureMessageFormat
     public const string KeyIdPrefix = "Key-Id: ";
     public const string SenderIdPrefix = "Sender-Id: ";
 
-    // The block's binary header: "CK", the block version (1 or 2), then the 16-byte Key-Id.
+    // The block's binary header: "CK", the block version (1 to 3), then the 16-byte Key-Id.
     private const int BlockHeaderBytes = 3;
     private const int KeyIdBytes = 16;
 
     /// <summary>Plain CORA4 body (32-byte message keys).</summary>
     public const byte BlockVersion1 = 1;
-    /// <summary>The Rust 0.19.0 body (64-byte message keys: mup, mupActual wrap, key commitment).</summary>
+    /// <summary>The Rust 0.19.0 body (full CORA, 64-byte message keys: mup, mupActual wrap, key commitment).</summary>
     public const byte BlockVersion2 = 2;
+    /// <summary>The CORA Lite body (Rust 0.22.0, "CLE2": 64-byte message keys, key package version 4).</summary>
+    public const byte BlockVersion3 = 3;
 
-    /// <summary>The block version for a body encrypted with <paramref name="keyPackage"/>: 2 for a
-    /// version-3 key package (64-byte key), 1 for older ones.</summary>
+    /// <summary>The block version for a body encrypted with <paramref name="keyPackage"/>: 3 for a
+    /// version-4 key package (CORA Lite), 2 for version 3 (full CORA), 1 for older ones.</summary>
     public static byte BlockVersionFor(ReadOnlySpan<byte> keyPackage) =>
-        keyPackage.Length > 0 && keyPackage[0] >= 3 ? BlockVersion2 : BlockVersion1;
+        keyPackage.Length == 0 ? BlockVersion1
+        : keyPackage[0] >= 4 ? BlockVersion3
+        : keyPackage[0] == 3 ? BlockVersion2
+        : BlockVersion1;
+
+    /// <summary>
+    /// True when a secure email is in a format this build can't open: in CORA Lite
+    /// (<paramref name="fullCora"/> false, pass <c>CoraRust.IsFullBuild</c>) anything but block
+    /// version 3, i.e. emails sent before 0.22.0, including the older readable Key-Id lines; never in
+    /// full CORA. Decided from the block header alone, without decrypting.
+    /// </summary>
+    public static bool IsOlderFormat(string? body, bool fullCora)
+    {
+        if (fullCora || !TryParse(body, out _, out _, out _, out var blockVersion))
+            return false;
+        return blockVersion != BlockVersion3;
+    }
 
     /// <summary>A new random key id (32 hex characters).</summary>
     public static string NewKeyId() => Guid.NewGuid().ToString("N");
@@ -62,8 +82,8 @@ public static class SecureMessageFormat
         ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
         if (keyId.Length != KeyIdBytes * 2)
             throw new ArgumentException("A Key-Id is 32 hex characters.", nameof(keyId));
-        if (blockVersion is not (BlockVersion1 or BlockVersion2))
-            throw new ArgumentOutOfRangeException(nameof(blockVersion), "The block version is 1 or 2.");
+        if (blockVersion is not (BlockVersion1 or BlockVersion2 or BlockVersion3))
+            throw new ArgumentOutOfRangeException(nameof(blockVersion), "The block version is 1, 2 or 3.");
         var keyBytes = Convert.FromHexString(keyId);
 
         var block = new byte[BlockHeaderBytes + KeyIdBytes + payload.Length];
@@ -96,8 +116,16 @@ public static class SecureMessageFormat
     /// As above, also returning the sending device's Sender-Id when the email names one (only
     /// emails written before 2026-11-02; empty otherwise — the key service routes by Key-Id).
     /// </summary>
-    public static bool TryParse(string? body, out string keyId, out string senderId, out byte[] payload)
+    public static bool TryParse(string? body, out string keyId, out string senderId, out byte[] payload) =>
+        TryParse(body, out keyId, out senderId, out payload, out _);
+
+    /// <summary>
+    /// As above, also returning the block version (1 to 3; 0 for an older email whose Key-Id is a
+    /// readable line, which has no block header).
+    /// </summary>
+    public static bool TryParse(string? body, out string keyId, out string senderId, out byte[] payload, out byte blockVersion)
     {
+        blockVersion = 0;
         keyId = string.Empty;
         senderId = string.Empty;
         payload = [];
@@ -147,8 +175,9 @@ public static class SecureMessageFormat
         }
 
         if (block.Length <= BlockHeaderBytes + KeyIdBytes || block[0] != (byte)'C' || block[1] != (byte)'K'
-            || block[2] is not (BlockVersion1 or BlockVersion2))
+            || block[2] is not (BlockVersion1 or BlockVersion2 or BlockVersion3))
             return false;
+        blockVersion = block[2];
         keyId = Convert.ToHexString(block, BlockHeaderBytes, KeyIdBytes).ToLowerInvariant();
         payload = block[(BlockHeaderBytes + KeyIdBytes)..];
         return true;
