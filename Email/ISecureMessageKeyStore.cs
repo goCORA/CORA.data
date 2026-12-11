@@ -139,6 +139,21 @@ public sealed class KeyShareRecord
     /// <summary>The request ID inside a signed key request (32 hex characters; Lite R1), so a repeated
     /// signed request is never answered twice (appendix C.1.2 rule 9). Null for other requests.</summary>
     public string? SignedRequestId { get; set; }
+
+    /// <summary>Lite R1: why a request was declined, when it wasn't the plain "not a recipient":
+    /// "otherIdentity" (the key was made for another identity on that address, B8), "identityMismatch"
+    /// (the requester's pin of this account was out of date), "keyChanged" (the requester's security key
+    /// changed and the user hasn't confirmed it). Null otherwise and for older entries.</summary>
+    public string? Reason { get; set; }
+
+    /// <summary>Lite R1: the requester's identity, for "otherIdentity" (the grantee of "Share earlier
+    /// emails"): its account group, identity hash (64 bytes) and the address in signed form.</summary>
+    public string? RequesterGroup { get; set; }
+    public byte[]? RequesterIdentityHash { get; set; }
+    public string? RequesterAddress { get; set; }
+
+    /// <summary>Lite R1: the user shared earlier emails with that requester (history share signed).</summary>
+    public bool HistoryShared { get; set; }
 }
 
 /// <summary>
@@ -188,6 +203,9 @@ public interface ISecureMessageKeyStore
 
     /// <summary>Adds an entry to the keys-shared history.</summary>
     Task AddShareAsync(KeyShareRecord share, CancellationToken cancellationToken = default);
+
+    /// <summary>Marks every entry of <paramref name="requestIds"/> as "earlier emails shared" (Lite R1).</summary>
+    Task MarkHistorySharedAsync(IEnumerable<string> requestIds, CancellationToken cancellationToken = default);
 
     /// <summary>The keys-shared history, newest first.</summary>
     Task<IReadOnlyList<KeyShareRecord>> GetSharesAsync(CancellationToken cancellationToken = default);

@@ -163,6 +163,32 @@ public class R1StoreTests : IDisposable
       var share = Assert.Single(await stores.SecureMessageKeys.GetSharesAsync());
       Assert.True(share.DeclinedByYou);
       Assert.Equal("00112233445566778899aabbccddeeff", share.SignedRequestId);
+      Assert.Null(share.Reason);
+      Assert.False(share.HistoryShared);
+   }
+
+   [Fact]
+   public async Task AnOtherIdentityDeclineKeepsTheRequesterUntilEarlierEmailsAreShared()
+   {
+      var stores = await OpenAsync();
+      await stores.SecureMessageKeys.AddShareAsync(new KeyShareRecord
+      {
+         RequestId = "q2", KeyId = "k7", RequesterAddresses = ["bob@example.com"], Shared = false, AtUtc = DateTime.UtcNow,
+         Reason = "otherIdentity", RequesterGroup = "group-c", RequesterIdentityHash = Ih(0xc0), RequesterAddress = "bob@example.com",
+      });
+      await stores.SecureMessageKeys.AddShareAsync(new KeyShareRecord { RequestId = "q3", KeyId = "k8", Shared = true, AtUtc = DateTime.UtcNow });
+
+      var declined = (await stores.SecureMessageKeys.GetSharesAsync()).Single(s => s.RequestId == "q2");
+      Assert.Equal("otherIdentity", declined.Reason);
+      Assert.Equal("group-c", declined.RequesterGroup);
+      Assert.Equal(Ih(0xc0), declined.RequesterIdentityHash);
+      Assert.Equal("bob@example.com", declined.RequesterAddress);
+      Assert.False(declined.HistoryShared);
+
+      await stores.SecureMessageKeys.MarkHistorySharedAsync(["q2", "missing"]);
+      var shares = await stores.SecureMessageKeys.GetSharesAsync();
+      Assert.True(shares.Single(s => s.RequestId == "q2").HistoryShared);
+      Assert.False(shares.Single(s => s.RequestId == "q3").HistoryShared);
    }
 
    [Fact]

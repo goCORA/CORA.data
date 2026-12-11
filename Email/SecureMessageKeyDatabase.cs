@@ -57,6 +57,11 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         public bool DeclinedByYou { get; set; }
         public DateTime AtUtc { get; set; }
         public string? SignedRequestId { get; set; }
+        public string? Reason { get; set; }
+        public string? RequesterGroup { get; set; }
+        public byte[]? RequesterIdentityHash { get; set; }
+        public string? RequesterAddress { get; set; }
+        public bool HistoryShared { get; set; }
     }
 
     private sealed class CorrespondentDoc
@@ -300,7 +305,26 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 DeclinedByYou = share.DeclinedByYou,
                 AtUtc = share.AtUtc == default ? DateTime.UtcNow : share.AtUtc,
                 SignedRequestId = share.SignedRequestId,
+                Reason = share.Reason,
+                RequesterGroup = share.RequesterGroup,
+                RequesterIdentityHash = share.RequesterIdentityHash?.ToArray(),
+                RequesterAddress = share.RequesterAddress,
+                HistoryShared = share.HistoryShared,
             });
+        }, cancellationToken);
+    }
+
+    public Task MarkHistorySharedAsync(IEnumerable<string> requestIds, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(requestIds);
+        var ids = requestIds.ToHashSet(StringComparer.Ordinal);
+        return Task.Run(() =>
+        {
+            foreach (var doc in _shares.FindAll().Where(d => ids.Contains(d.RequestId) && !d.HistoryShared).ToList())
+            {
+                doc.HistoryShared = true;
+                _shares.Update(doc);
+            }
         }, cancellationToken);
     }
 
@@ -317,6 +341,11 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 DeclinedByYou = d.DeclinedByYou,
                 AtUtc = d.AtUtc,
                 SignedRequestId = d.SignedRequestId,
+                Reason = d.Reason,
+                RequesterGroup = d.RequesterGroup,
+                RequesterIdentityHash = d.RequesterIdentityHash?.ToArray(),
+                RequesterAddress = d.RequesterAddress,
+                HistoryShared = d.HistoryShared,
             })
             .ToList(), cancellationToken);
 

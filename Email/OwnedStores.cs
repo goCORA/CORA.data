@@ -566,6 +566,12 @@ internal sealed class OwnedSecureMessageKeyStore(OwnerStoreRouter router) : ISec
 
     public Task AddShareAsync(KeyShareRecord share, CancellationToken cancellationToken = default) => W.AddShareAsync(share, cancellationToken);
 
+    public Task MarkHistorySharedAsync(IEnumerable<string> requestIds, CancellationToken cancellationToken = default)
+    {
+        var ids = requestIds.ToList();
+        return router.Reads.ForEachAsync(s => s.SecureMessageKeys.MarkHistorySharedAsync(ids, cancellationToken));
+    }
+
     public async Task<IReadOnlyList<KeyShareRecord>> GetSharesAsync(CancellationToken cancellationToken = default) =>
         (await AllAsync(s => s.GetSharesAsync(cancellationToken)).ConfigureAwait(false)).OrderByDescending(s => s.AtUtc).ToList();
 
