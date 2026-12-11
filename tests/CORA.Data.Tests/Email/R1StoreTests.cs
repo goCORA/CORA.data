@@ -109,10 +109,60 @@ public class R1StoreTests : IDisposable
    public async Task SignedRequestIsKeptWithTheKeyRequest()
    {
       var stores = await OpenAsync();
-      await stores.SecureMessageKeys.SaveRequestAsync(new KeyRequestRecord { KeyId = "k3", RequestId = "r3", SenderAddress = "a@example.com", SignedRequest = [9, 8, 7] });
+      await stores.SecureMessageKeys.SaveRequestAsync(new KeyRequestRecord
+      {
+         KeyId = "k3", RequestId = "r3", SenderAddress = "a@example.com", SignedRequest = [9, 8, 7],
+         Mailbox = "Me@Example.com", SenderSignedForm = "a@example.com", Status = "collected", SealedKey = [5],
+         AnswerSigned = [1, 2], AnswerIdentityChain = [3], AnswerSenderGroup = "group-a", AnswerSenderKey = [4],
+      });
       await stores.SecureMessageKeys.SaveRequestAsync(new KeyRequestRecord { KeyId = "k4", RequestId = "r4", SenderAddress = "a@example.com" });
-      Assert.Equal(new byte[] { 9, 8, 7 }, (await stores.SecureMessageKeys.GetRequestAsync("k3"))!.SignedRequest);
-      Assert.Null((await stores.SecureMessageKeys.GetRequestAsync("k4"))!.SignedRequest);
+      var kept = (await stores.SecureMessageKeys.GetRequestAsync("k3"))!;
+      Assert.Equal(new byte[] { 9, 8, 7 }, kept.SignedRequest);
+      Assert.Equal("Me@Example.com", kept.Mailbox);
+      Assert.Equal("a@example.com", kept.SenderSignedForm);
+      Assert.Equal("collected", kept.Status);
+      Assert.Equal(new byte[] { 1, 2 }, kept.AnswerSigned);
+      Assert.Equal(new byte[] { 3 }, kept.AnswerIdentityChain);
+      Assert.Equal("group-a", kept.AnswerSenderGroup);
+      Assert.Equal(new byte[] { 4 }, kept.AnswerSenderKey);
+      var old = (await stores.SecureMessageKeys.GetRequestAsync("k4"))!;
+      Assert.Null(old.SignedRequest);
+      Assert.Null(old.AnswerSigned);
+      Assert.Null(old.Mailbox);
+   }
+
+   [Fact]
+   public async Task AnOlderCopyOfAKeyNeverReplacesARecordedIdentity()
+   {
+      // B8: a record from the cloud written before a first contact's identity was recorded here.
+      var stores = await OpenAsync();
+      var bob = CoraRust.AddressSignedForm("bob@example.com");
+      var carol = CoraRust.AddressSignedForm("carol@example.com");
+      await stores.SecureMessageKeys.AddAsync(Record("k5"));
+      Assert.True(await stores.SecureMessageKeys.RecordSnapshotAsync("k5", bob, Group('B'), Ih(0xb0)));
+
+      var older = Record("k5");
+      older.Snapshot = [new RecipientSnapshot { Address = bob.Text, Group = Group('X'), IdentityHash = Ih(0xee) },
+         new RecipientSnapshot { Address = carol.Text, Group = Group('C'), IdentityHash = Ih(0xc0) }];
+      await stores.SecureMessageKeys.AddAsync(older);
+
+      var record = (await stores.SecureMessageKeys.GetAsync("k5"))!;
+      Assert.Equal(Ih(0xb0), Assert.IsType<ConversationSnapshot.Identity>(record.SnapshotFor(bob)).IdentityHash);
+      Assert.Equal(Ih(0xc0), Assert.IsType<ConversationSnapshot.Identity>(record.SnapshotFor(carol)).IdentityHash);
+   }
+
+   [Fact]
+   public async Task KeySharesKeepTheSignedRequestIdAndTheUsersDecline()
+   {
+      var stores = await OpenAsync();
+      await stores.SecureMessageKeys.AddShareAsync(new KeyShareRecord
+      {
+         RequestId = "q1", KeyId = "k6", RequesterAddresses = ["bob@example.com"], Shared = false, DeclinedByYou = true,
+         AtUtc = DateTime.UtcNow, SignedRequestId = "00112233445566778899aabbccddeeff",
+      });
+      var share = Assert.Single(await stores.SecureMessageKeys.GetSharesAsync());
+      Assert.True(share.DeclinedByYou);
+      Assert.Equal("00112233445566778899aabbccddeeff", share.SignedRequestId);
    }
 
    [Fact]

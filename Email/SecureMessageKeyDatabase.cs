@@ -37,6 +37,12 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         public DateTime CreatedUtc { get; set; }
         public DateTime ExpiresUtc { get; set; }
         public byte[]? SignedRequest { get; set; }
+        public string? Mailbox { get; set; }
+        public string? SenderSignedForm { get; set; }
+        public byte[]? AnswerSigned { get; set; }
+        public byte[]? AnswerIdentityChain { get; set; }
+        public string? AnswerSenderGroup { get; set; }
+        public byte[]? AnswerSenderKey { get; set; }
     }
 
     private sealed class KeyShareDoc
@@ -48,7 +54,9 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         public string Subject { get; set; } = string.Empty;
         public List<string> RequesterAddresses { get; set; } = new();
         public bool Shared { get; set; }
+        public bool DeclinedByYou { get; set; }
         public DateTime AtUtc { get; set; }
+        public string? SignedRequestId { get; set; }
     }
 
     private sealed class CorrespondentDoc
@@ -137,6 +145,12 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         CreatedUtc = d.CreatedUtc,
         ExpiresUtc = d.ExpiresUtc,
         SignedRequest = d.SignedRequest?.ToArray(),
+        Mailbox = d.Mailbox,
+        SenderSignedForm = d.SenderSignedForm,
+        AnswerSigned = d.AnswerSigned?.ToArray(),
+        AnswerIdentityChain = d.AnswerIdentityChain?.ToArray(),
+        AnswerSenderGroup = d.AnswerSenderGroup,
+        AnswerSenderKey = d.AnswerSenderKey?.ToArray(),
     };
 
     public Task AddAsync(SecureMessageKeyRecord record, CancellationToken cancellationToken = default)
@@ -148,6 +162,14 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
 
         return Task.Run(() =>
         {
+            // B8: an identity in the snapshot is never replaced, also not by an older copy of the record
+            // (from the cloud): entries already here win; the record adds addresses not here yet.
+            var snapshot = CleanSnapshot(record.Snapshot);
+            if (_keys.FindById(record.KeyId)?.Snapshot is { Count: > 0 } existing)
+            {
+                var kept = existing.Where(s => s.IsIdentity).ToList();
+                snapshot = kept.Concat(snapshot.Where(s => kept.All(k => k.Address != s.Address))).ToList();
+            }
             _keys.Upsert(new SecureMessageKeyDoc
             {
                 KeyId = record.KeyId,
@@ -158,7 +180,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 KeyPackage = record.KeyPackage.ToArray(),
                 CreatedUtc = record.CreatedUtc == default ? DateTime.UtcNow : record.CreatedUtc,
                 Received = record.Received,
-                Snapshot = CleanSnapshot(record.Snapshot),
+                Snapshot = snapshot,
             });
         }, cancellationToken);
     }
@@ -241,6 +263,12 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 CreatedUtc = request.CreatedUtc == default ? DateTime.UtcNow : request.CreatedUtc,
                 ExpiresUtc = request.ExpiresUtc,
                 SignedRequest = request.SignedRequest?.ToArray(),
+                Mailbox = request.Mailbox,
+                SenderSignedForm = request.SenderSignedForm,
+                AnswerSigned = request.AnswerSigned?.ToArray(),
+                AnswerIdentityChain = request.AnswerIdentityChain?.ToArray(),
+                AnswerSenderGroup = request.AnswerSenderGroup,
+                AnswerSenderKey = request.AnswerSenderKey?.ToArray(),
             });
         }, cancellationToken);
     }
@@ -269,7 +297,9 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 Subject = share.Subject,
                 RequesterAddresses = share.RequesterAddresses.ToList(),
                 Shared = share.Shared,
+                DeclinedByYou = share.DeclinedByYou,
                 AtUtc = share.AtUtc == default ? DateTime.UtcNow : share.AtUtc,
+                SignedRequestId = share.SignedRequestId,
             });
         }, cancellationToken);
     }
@@ -284,7 +314,9 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 Subject = d.Subject,
                 RequesterAddresses = d.RequesterAddresses.ToList(),
                 Shared = d.Shared,
+                DeclinedByYou = d.DeclinedByYou,
                 AtUtc = d.AtUtc,
+                SignedRequestId = d.SignedRequestId,
             })
             .ToList(), cancellationToken);
 

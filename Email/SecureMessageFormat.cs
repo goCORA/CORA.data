@@ -194,6 +194,28 @@ public static class SecureMessageFormat
         return text.Trim().ToLowerInvariant();
     }
 
+    /// <summary>
+    /// The signed form (Lite R1, readiness B12) of an address or "Name &lt;address&gt;": the bare
+    /// address with spaces and tabs trimmed and only A–Z lowered. Null when there is none (empty, or
+    /// outside 3 to 320 bytes). Unlike <see cref="NormalizeAddress"/> it never lowers other letters.
+    /// </summary>
+    public static CORA.Core.Native.SignedAddress? SignedFormOf(string? address)
+    {
+        if (string.IsNullOrWhiteSpace(address))
+            return null;
+        var text = address.Trim();
+        if (MailboxAddress.TryParse(text, out var mailbox))
+            text = mailbox.Address;
+        try
+        {
+            return CORA.Core.Native.CoraRust.AddressSignedForm(text);
+        }
+        catch (ArgumentException)
+        {
+            return null;
+        }
+    }
+
     /// <summary>Splits a comma/semicolon separated recipient list into normalized addresses (no duplicates).</summary>
     public static List<string> SplitAddresses(string? recipients) =>
         (recipients ?? string.Empty)

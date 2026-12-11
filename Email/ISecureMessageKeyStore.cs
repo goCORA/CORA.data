@@ -86,7 +86,10 @@ public sealed class KeyRequestRecord
     public string SenderAddress { get; set; } = string.Empty;
     /// <summary>The one-time private key, encrypted with this device's master key.</summary>
     public byte[] ProtectedPrivate { get; set; } = [];
-    /// <summary>"pending", "answered" (sealed key collected, not opened yet), "declined" or "expired".</summary>
+    /// <summary>"pending", "collected" (Lite R1: the answer is kept here, its checks not done yet), "answered" (sealed key collected and checked, not opened yet), "declined", "unavailable" or "expired";
+    /// Lite R1 also: "otherIdentity" (the key was made for this account's previous identity, B8),
+    /// "identityMismatch" (the sender's identity changed: confirm it, then ask again), "blocked" (the
+    /// sender's identity changed and waits for the user) and "refused" (the answer failed its checks).</summary>
     public string Status { get; set; } = "pending";
     /// <summary>The collected answer (93 bytes), kept until it has been opened and stored.</summary>
     public byte[]? SealedKey { get; set; }
@@ -98,6 +101,21 @@ public sealed class KeyRequestRecord
     /// Null for a request made before R1 (v1 signature only).
     /// </summary>
     public byte[]? SignedRequest { get; set; }
+
+    /// <summary>The mailbox of this account the email came to, as shown (Lite R1; null before R1).</summary>
+    public string? Mailbox { get; set; }
+
+    /// <summary>The signed form (B12) of the email's From address (Lite R1; null before R1, when it
+    /// is taken from <see cref="SenderAddress"/>).</summary>
+    public string? SenderSignedForm { get; set; }
+
+    /// <summary>Lite R1: the rest of the collected answer (the service deletes it once collected), kept
+    /// until its checks (C.1.3) are done: the signed answer, the sender's identity chain, or its group and
+    /// Ed25519 key. Also the sender's published key from an "identityMismatch" decline.</summary>
+    public byte[]? AnswerSigned { get; set; }
+    public byte[]? AnswerIdentityChain { get; set; }
+    public string? AnswerSenderGroup { get; set; }
+    public byte[]? AnswerSenderKey { get; set; }
 }
 
 /// <summary>"Keys shared" history (sender side): one entry per answered or declined request.</summary>
@@ -117,6 +135,10 @@ public sealed class KeyShareRecord
     /// </summary>
     public bool DeclinedByYou { get; set; }
     public DateTime AtUtc { get; set; }
+
+    /// <summary>The request ID inside a signed key request (32 hex characters; Lite R1), so a repeated
+    /// signed request is never answered twice (appendix C.1.2 rule 9). Null for other requests.</summary>
+    public string? SignedRequestId { get; set; }
 }
 
 /// <summary>
