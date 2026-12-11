@@ -1,3 +1,5 @@
+using CORA.Core.Native;
+
 namespace CORA.Data.Email;
 
 /// <summary>
@@ -33,6 +35,42 @@ public sealed class SecureMessageKeyRecord
     /// from this device. Only sent keys are ever shared with requesters.
     /// </summary>
     public bool Received { get; set; }
+
+    /// <summary>
+    /// Who the key was made for (readiness B8, C.1.2 rule 7) [Both]: one entry per recipient address
+    /// whose identity was pinned when the key was made, or recorded at its first valid request. An
+    /// address without an entry is a first contact. Empty for keys made before R1 (each recipient is
+    /// then a first contact; a different identity on that address is still stopped by its pin).
+    /// Never changed once an identity is in it.
+    /// </summary>
+    public List<RecipientSnapshot> Snapshot { get; set; } = new();
+
+    /// <summary>The snapshot entry for <paramref name="address"/>, as rule 7 takes it.</summary>
+    public ConversationSnapshot SnapshotFor(SignedAddress address)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        return Snapshot.FirstOrDefault(s => s.Address == address.Text) is { IsIdentity: true } entry
+            ? new ConversationSnapshot.Identity(entry.Group.ToArray(), entry.IdentityHash.ToArray())
+            : new ConversationSnapshot.FirstContact();
+    }
+}
+
+/// <summary>One recipient's entry in a conversation's authorization snapshot (B8): the address in
+/// signed form, and the account group and identity hash pinned for it.</summary>
+public sealed class RecipientSnapshot
+{
+    /// <summary>The recipient address in signed form (<see cref="CoraRust.AddressSignedForm"/>).</summary>
+    public string Address { get; set; } = string.Empty;
+
+    public byte[] Group { get; set; } = [];
+
+    /// <summary>The identity hash (64 bytes).</summary>
+    public byte[] IdentityHash { get; set; } = [];
+
+    /// <summary>False for a malformed entry, which counts as a first contact.</summary>
+    [LiteDB.BsonIgnore]
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsIdentity => Group.Length > 0 && IdentityHash.Length == 64;
 }
 
 /// <summary>
@@ -54,6 +92,12 @@ public sealed class KeyRequestRecord
     public byte[]? SealedKey { get; set; }
     public DateTime CreatedUtc { get; set; }
     public DateTime ExpiresUtc { get; set; }
+
+    /// <summary>
+    /// The signed key request (C.1.2) this device sent, kept to check the answer against it (C.1.3).
+    /// Null for a request made before R1 (v1 signature only).
+    /// </summary>
+    public byte[]? SignedRequest { get; set; }
 }
 
 /// <summary>"Keys shared" history (sender side): one entry per answered or declined request.</summary>
@@ -98,6 +142,13 @@ public interface ISecureMessageKeyStore
 
     /// <summary>Removes the record with this key id, if present.</summary>
     Task RemoveAsync(string keyId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Records the identity a recipient address had at its first valid request (rule 7 "record now",
+    /// B8). Only fills a first-contact entry: an identity already recorded is never replaced. False
+    /// when there is no such record or the address already has an identity.
+    /// </summary>
+    Task<bool> RecordSnapshotAsync(string keyId, SignedAddress address, byte[] group, byte[] identityHash, CancellationToken cancellationToken = default);
 
     // ---- Key requests (recipient) and the keys-shared history (sender) ----
 

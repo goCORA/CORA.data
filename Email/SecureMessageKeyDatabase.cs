@@ -1,3 +1,4 @@
+using CORA.Core.Native;
 using CORA.Core.Security;
 using LiteDB;
 
@@ -20,6 +21,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         public byte[] KeyPackage { get; set; } = [];
         public DateTime CreatedUtc { get; set; }
         public bool Received { get; set; }
+        public List<RecipientSnapshot> Snapshot { get; set; } = new();
     }
 
     private sealed class KeyRequestDoc
@@ -34,6 +36,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         public byte[]? SealedKey { get; set; }
         public DateTime CreatedUtc { get; set; }
         public DateTime ExpiresUtc { get; set; }
+        public byte[]? SignedRequest { get; set; }
     }
 
     private sealed class KeyShareDoc
@@ -87,7 +90,40 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         KeyPackage = d.KeyPackage.ToArray(),
         CreatedUtc = d.CreatedUtc,
         Received = d.Received,
+        Snapshot = (d.Snapshot ?? []).Select(CopyOf).ToList(),
     };
+
+    private static RecipientSnapshot CopyOf(RecipientSnapshot s) => new()
+    {
+        Address = s.Address ?? string.Empty,
+        Group = (s.Group ?? []).ToArray(),
+        IdentityHash = (s.IdentityHash ?? []).ToArray(),
+    };
+
+    // Snapshot entries as stored: addresses in signed form, one entry per address (the first one
+    // with an identity wins), malformed entries dropped (they would only count as first contact).
+    private static List<RecipientSnapshot> CleanSnapshot(IEnumerable<RecipientSnapshot>? entries)
+    {
+        var list = new List<RecipientSnapshot>();
+        foreach (var e in entries ?? [])
+        {
+            if (e is null || !e.IsIdentity)
+                continue;
+            string address;
+            try
+            {
+                address = CoraRust.AddressSignedForm(e.Address ?? string.Empty).Text;
+            }
+            catch (ArgumentException)
+            {
+                continue;
+            }
+            if (list.Any(x => x.Address == address))
+                continue;
+            list.Add(new RecipientSnapshot { Address = address, Group = e.Group.ToArray(), IdentityHash = e.IdentityHash.ToArray() });
+        }
+        return list;
+    }
 
     private static KeyRequestRecord ToRequest(KeyRequestDoc d) => new()
     {
@@ -100,6 +136,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         SealedKey = d.SealedKey?.ToArray(),
         CreatedUtc = d.CreatedUtc,
         ExpiresUtc = d.ExpiresUtc,
+        SignedRequest = d.SignedRequest?.ToArray(),
     };
 
     public Task AddAsync(SecureMessageKeyRecord record, CancellationToken cancellationToken = default)
@@ -121,6 +158,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 KeyPackage = record.KeyPackage.ToArray(),
                 CreatedUtc = record.CreatedUtc == default ? DateTime.UtcNow : record.CreatedUtc,
                 Received = record.Received,
+                Snapshot = CleanSnapshot(record.Snapshot),
             });
         }, cancellationToken);
     }
@@ -163,6 +201,28 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
     public Task RemoveAsync(string keyId, CancellationToken cancellationToken = default) =>
         Task.Run(() => _keys.Delete(keyId), cancellationToken);
 
+    public Task<bool> RecordSnapshotAsync(string keyId, SignedAddress address, byte[] group, byte[] identityHash, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(keyId);
+        ArgumentNullException.ThrowIfNull(address);
+        ArgumentNullException.ThrowIfNull(group);
+        ArgumentNullException.ThrowIfNull(identityHash);
+        var entry = new RecipientSnapshot { Address = address.Text, Group = group.ToArray(), IdentityHash = identityHash.ToArray() };
+        if (!entry.IsIdentity)
+            throw new ArgumentException("A snapshot entry needs an account group and a 64-byte identity hash.", nameof(identityHash));
+        return Task.Run(() =>
+        {
+            if (_keys.FindById(keyId) is not { } doc)
+                return false;
+            doc.Snapshot ??= [];
+            if (doc.Snapshot.Any(s => s.Address == address.Text && s.IsIdentity))
+                return false;   // never replaced
+            doc.Snapshot.RemoveAll(s => s.Address == address.Text);
+            doc.Snapshot.Add(entry);
+            return _keys.Update(doc);
+        }, cancellationToken);
+    }
+
     public Task SaveRequestAsync(KeyRequestRecord request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -180,6 +240,7 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
                 SealedKey = request.SealedKey?.ToArray(),
                 CreatedUtc = request.CreatedUtc == default ? DateTime.UtcNow : request.CreatedUtc,
                 ExpiresUtc = request.ExpiresUtc,
+                SignedRequest = request.SignedRequest?.ToArray(),
             });
         }, cancellationToken);
     }

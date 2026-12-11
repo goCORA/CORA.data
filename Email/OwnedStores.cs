@@ -1,3 +1,4 @@
+using CORA.Core.Native;
 using CORA.Data.Contacts;
 
 namespace CORA.Data.Email;
@@ -528,6 +529,17 @@ internal sealed class OwnedSecureMessageKeyStore(OwnerStoreRouter router) : ISec
 
     public Task RemoveAsync(string keyId, CancellationToken cancellationToken = default) =>
         router.Reads.ForEachAsync(s => s.SecureMessageKeys.RemoveAsync(keyId, cancellationToken));
+
+    public async Task<bool> RecordSnapshotAsync(string keyId, SignedAddress address, byte[] group, byte[] identityHash,
+        CancellationToken cancellationToken = default)
+    {
+        foreach (var set in router.Reads)
+        {
+            if (await set.SecureMessageKeys.RecordSnapshotAsync(keyId, address, group, identityHash, cancellationToken).ConfigureAwait(false))
+                return true;
+        }
+        return false;
+    }
 
     public async Task SaveRequestAsync(KeyRequestRecord request, CancellationToken cancellationToken = default)
     {

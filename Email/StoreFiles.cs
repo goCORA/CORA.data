@@ -32,6 +32,13 @@ internal static class StoreFiles
     public const string RecentRecipients = "recent_recipients.litedb";
 
     /// <summary>
+    /// This device's cache of the shared pins and of contacts' identity records (Lite readiness R1,
+    /// appendix C.16). Deliberately not in <see cref="Databases"/>: no backup carries it, so a restore
+    /// can never roll pins back (readiness B9). <see cref="IDataStores.WipeAllAsync"/> deletes it too.
+    /// </summary>
+    public const string IdentityPins = "identity_pins.litedb";
+
+    /// <summary>
     /// Mail waiting to merge after an online restore, and its attachments. Not in
     /// <see cref="Databases"/>: they exist only between the restore and the next start.
     /// </summary>

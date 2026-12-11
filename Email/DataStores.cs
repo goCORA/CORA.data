@@ -42,6 +42,10 @@ public interface IDataStores : IDisposable
     IRecentRecipientStore RecentRecipients { get; }
     ISyncStateStore SyncState { get; }
 
+    /// <summary>This device's cache of the shared pins and contacts' identity records (Lite readiness R1). Not per owner
+    /// (entries are keyed by goCORA account), never backed up.</summary>
+    IIdentityPinsStore IdentityPins { get; }
+
     /// <summary>Raised after a change that sync carries to other devices. May come from any thread.</summary>
     event Action? SyncableDataChanged;
 
@@ -217,6 +221,7 @@ public sealed class SecureDataStores : IDataStores, IDisposable
     // (claude/design-per-account-ownership.md): the ownerless set (today's files) plus one set per
     // goCORA account opened on this device, reached through the router-backed layers below.
     private readonly MailSyncDatabase _mailSync;
+    private readonly IdentityPinsDatabase _identityPins;
     private readonly OwnerStoreRouter _router;
     private readonly Dictionary<string, OwnerStoreSet> _ownerSets = new(StringComparer.Ordinal);
     private readonly IPreferenceStore _preferences;
@@ -257,12 +262,14 @@ public sealed class SecureDataStores : IDataStores, IDisposable
     public ISecureMessageKeyStore SecureMessageKeys => _secureMessageKeys;
     public IRecentRecipientStore RecentRecipients => _recentRecipients;
     public ISyncStateStore SyncState => _syncState;
+    public IIdentityPinsStore IdentityPins => _identityPins;
     public event Action? SyncableDataChanged;
 
-    private SecureDataStores(string baseDir, MailSyncDatabase mailSync, OwnerStoreSet ownerless, IPreferenceStore preferences)
+    private SecureDataStores(string baseDir, MailSyncDatabase mailSync, IdentityPinsDatabase identityPins, OwnerStoreSet ownerless, IPreferenceStore preferences)
     {
         _baseDir = baseDir;
         _mailSync = mailSync;
+        _identityPins = identityPins;
         _preferences = preferences;
         _router = new OwnerStoreRouter(ownerless);
 
@@ -314,6 +321,7 @@ public sealed class SecureDataStores : IDataStores, IDisposable
     private IEnumerable<IFlushableStore> FlushablesLocked()
     {
         yield return _mailSync;
+        yield return _identityPins;
         foreach (var store in _router.Ownerless.Flushables)
             yield return store;
         foreach (var set in _ownerSets.Values)
@@ -494,6 +502,15 @@ public sealed class SecureDataStores : IDataStores, IDisposable
 
         var problems = new List<string>();
         DeleteOwnerDirectory(owner.Directory, problems);
+        try
+        {
+            // The account's cached pins go with it (the shared copy stays in Firestore).
+            await _identityPins.RemovePinsAsync(ownerUid).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            problems.Add($"Cached pins ({ex.Message})");
+        }
         if (keepWithoutOwner)
             return problems;
 
@@ -696,7 +713,8 @@ public sealed class SecureDataStores : IDataStores, IDisposable
 
         // Each database plus anything named after it: the atomic-flush ".tmp", the
         // ".legacy-plaintext" migration copy and the ".unrecovered-*.bak" safety copies.
-        foreach (var name in StoreFiles.Databases.Append(StoreFiles.SyncState).Append(StoreFiles.RecentRecipients).Append(StoreFiles.PendingLocalMail))
+        foreach (var name in StoreFiles.Databases.Append(StoreFiles.SyncState).Append(StoreFiles.RecentRecipients).Append(StoreFiles.PendingLocalMail)
+                     .Append(StoreFiles.IdentityPins))
         {
             foreach (var file in Directory.EnumerateFiles(baseDir, name + "*").ToList())
                 TryDeleteFile(file, failed);
@@ -829,19 +847,26 @@ public sealed class SecureDataStores : IDataStores, IDisposable
         var mailSync = new MailSyncDatabase(
             Path.Combine(baseDir, StoreFiles.MailSync),
             Path.Combine(baseDir, StoreFiles.AttachmentsDirectory));
+        IdentityPinsDatabase? identityPins = null;
         OwnerStoreSet ownerless;
         try
         {
+            identityPins = new IdentityPinsDatabase(Path.Combine(baseDir, StoreFiles.IdentityPins));
             ownerless = OwnerStoreSet.OpenOwnerless(baseDir, secureKeyStorage, preferences);
         }
         catch
         {
             ((IFlushableStore)mailSync).SuppressFlush();
             mailSync.Dispose();
+            if (identityPins is not null)
+            {
+                ((IFlushableStore)identityPins).SuppressFlush();
+                identityPins.Dispose();
+            }
             throw;
         }
 
-        return new SecureDataStores(baseDir, mailSync, ownerless, preferences);
+        return new SecureDataStores(baseDir, mailSync, identityPins, ownerless, preferences);
     }
 
     public void Dispose()
@@ -882,6 +907,13 @@ public sealed class SecureDataStores : IDataStores, IDisposable
         try
         {
             _mailSync.Dispose();
+        }
+        catch
+        {
+        }
+        try
+        {
+            _identityPins.Dispose();
         }
         catch
         {
