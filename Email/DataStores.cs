@@ -103,6 +103,13 @@ public interface IDataStores : IDisposable
     /// <summary>Every mail account address on this device, whoever keeps it, once each (lowercase): the free mailbox limit counts these (decision 13).</summary>
     IReadOnlySet<string> MailAccountAddressesOnDevice();
 
+    /// <summary>
+    /// The same addresses as <see cref="MailAccountAddressesOnDevice"/>, each with whether it is shown now
+    /// (kept by the signed-in goCORA account, or shown while signed out) or kept by another goCORA account
+    /// on this device and hidden. The mailbox limit message lists them (Joe, 2026-12-12). Sorted: shown first.
+    /// </summary>
+    IReadOnlyList<MailboxOnDevice> MailAccountsOnDevice();
+
     /// <summary>How many mail accounts all goCORA accounts' sets on this device hold, leaving out <paramref name="exceptOwnerUid"/>'s.</summary>
     int CountOwnedMailAccounts(string? exceptOwnerUid);
 
@@ -199,6 +206,9 @@ internal interface IFlushableStore
     /// <summary>Tells the underlying <see cref="EncryptedLiteDbFile"/> to skip its flush on Dispose.</summary>
     void SuppressFlush();
 }
+
+/// <summary>A mail account address on this device and whether it is shown now (see <see cref="IDataStores.MailAccountsOnDevice"/>).</summary>
+public sealed record MailboxOnDevice(string Address, bool Shown);
 
 /// <summary>
 /// Default <see cref="IDataStores"/> implementation. Owns the entire encryption/storage
@@ -398,6 +408,31 @@ public sealed class SecureDataStores : IDataStores, IDisposable
         var sets = new List<OwnerStoreSet> { _router.Ownerless };
         sets.AddRange(OwnerUidsOnDisk().Select(OpenOwnerSet));
         return sets;
+    }
+
+    /// <inheritdoc/>
+    public IReadOnlyList<MailboxOnDevice> MailAccountsOnDevice()
+    {
+        var shownOwners = _router.Reads.Select(s => s.OwnerUid).ToHashSet();
+        var shown = new Dictionary<string, bool>(StringComparer.Ordinal);
+        foreach (var set in AllSets())
+        {
+            if (!set.Accounts.Raw.CollectionExists("Accounts"))
+                continue;
+            var isShown = shownOwners.Contains(set.OwnerUid);
+            foreach (var doc in set.Accounts.Raw.GetCollection("Accounts").FindAll())
+            {
+                if (!doc["_id"].IsString)
+                    continue;
+                var address = doc["_id"].AsString.Trim().ToLowerInvariant();
+                shown[address] = (shown.TryGetValue(address, out var before) && before) || isShown;
+            }
+        }
+        return shown
+            .Select(p => new MailboxOnDevice(p.Key, p.Value))
+            .OrderByDescending(m => m.Shown)
+            .ThenBy(m => m.Address, StringComparer.Ordinal)
+            .ToList();
     }
 
     /// <inheritdoc/>

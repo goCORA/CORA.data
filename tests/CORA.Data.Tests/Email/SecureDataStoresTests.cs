@@ -320,6 +320,29 @@ public class SecureDataStoresTests : IDisposable
       Assert.Empty(await stores.Accounts.LoadAllAsync());
    }
 
+   // Usability (Joe, 2026-12-12): the mailbox limit lists what it counts, shown or hidden.
+   [Fact]
+   public async Task MailAccountsOnDevice_TellsShownFromHidden()
+   {
+      var stores = await CreateStoresAsync();
+      stores.UseOwner("uidA1", signedIn: true, showOwnerWhenSignedOut: false);
+      await stores.Accounts.SaveAccountAsync(new MailAccount { EmailAddress = "Mine@Example.com" });
+      stores.UseOwner("uidB2", signedIn: true, showOwnerWhenSignedOut: false);
+      await stores.Accounts.SaveAccountAsync(new MailAccount { EmailAddress = "other@example.com" });
+      await stores.Accounts.SaveAccountAsync(new MailAccount { EmailAddress = "mine@example.com" });
+
+      // Signed in as A1: its mailbox is shown; B2's other mailbox is hidden; the shared one counts once, shown.
+      stores.UseOwner("uidA1", signedIn: true, showOwnerWhenSignedOut: false);
+      var list = stores.MailAccountsOnDevice();
+      Assert.Equal([new MailboxOnDevice("mine@example.com", true), new MailboxOnDevice("other@example.com", false)], list);
+      Assert.Equal(list.Select(m => m.Address).ToHashSet(), stores.MailAccountAddressesOnDevice());
+
+      // Signed out, the last account hiding its mailboxes: nothing is shown, both still count.
+      stores.UseOwner("uidA1", signedIn: false, showOwnerWhenSignedOut: false);
+      Assert.All(stores.MailAccountsOnDevice(), m => Assert.False(m.Shown));
+      Assert.Equal(2, stores.MailAccountsOnDevice().Count);
+   }
+
    [Fact]
    public async Task MailboxData_FollowsTheSetThatHoldsTheMailbox()
    {
