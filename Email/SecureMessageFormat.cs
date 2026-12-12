@@ -71,6 +71,60 @@ public static class SecureMessageFormat
         return blockVersion != BlockVersion3;
     }
 
+    /// <summary>
+    /// Lite readiness R1 (A1): true when the email's encrypted block was made by a newer version of
+    /// goCORA (full CORA) that this build can't read: the block starts with the full-format byte F1,
+    /// or is a "CK" block of a version above 3, or a version 3 block whose body starts with F1 (a
+    /// CORA Lite body always starts "CLE2"). Decided from the block alone, without decrypting or
+    /// asking for a key. The full-format wrapper isn't final yet, so all three are recognised.
+    /// </summary>
+    public static bool IsNewerFormat(string? body)
+    {
+        if (string.IsNullOrEmpty(body))
+            return false;
+        var begin = body.IndexOf(BeginMarker, StringComparison.Ordinal);
+        if (begin < 0)
+            return false;
+        var end = body.IndexOf(EndMarker, begin + BeginMarker.Length, StringComparison.Ordinal);
+        if (end < 0)
+            return false;
+        var base64 = new StringBuilder();
+        foreach (var raw in body.Substring(begin + BeginMarker.Length, end - begin - BeginMarker.Length).Split('\n'))
+        {
+            var line = raw.Trim();
+            if (line.Length == 0)
+                continue;
+            // An older email (readable Key-Id line): its block is a random-looking payload, never newer.
+            if (line.StartsWith(KeyIdPrefix, StringComparison.Ordinal) || line.StartsWith(SenderIdPrefix, StringComparison.Ordinal))
+                return false;
+            base64.Append(line);
+        }
+        byte[] block;
+        try
+        {
+            block = Convert.FromBase64String(base64.ToString());
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+        if (block.Length == 0)
+            return false;
+        if (block[0] == FullFormatByte)
+            return true;
+        if (block.Length >= BlockHeaderBytes && block[0] == (byte)'C' && block[1] == (byte)'K')
+        {
+            if (block[2] > BlockVersion3)
+                return true;
+            // Only a version 3 block: its Lite body always starts "CLE2" (a version 2 body starts with a length).
+            return block[2] == BlockVersion3 && block.Length > BlockHeaderBytes + KeyIdBytes && block[BlockHeaderBytes + KeyIdBytes] == FullFormatByte;
+        }
+        return false;
+    }
+
+    // The first byte of every full-CORA object (appendix B.1).
+    private const byte FullFormatByte = 0xF1;
+
     /// <summary>A new random key id (32 hex characters).</summary>
     public static string NewKeyId() => Guid.NewGuid().ToString("N");
 

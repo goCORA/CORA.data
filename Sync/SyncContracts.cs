@@ -9,6 +9,13 @@ public sealed class SyncVersionOutdatedException : Exception;
 /// <summary>A snapshot from before a Reset: no key this device can reach opens it.</summary>
 public sealed class SyncSnapshotUnreadableException : Exception;
 
+/// <summary>
+/// Lite readiness R1 (A1/A2): the cloud's snapshot was written by a newer version of goCORA (full CORA).
+/// Unlike <see cref="SyncSnapshotUnreadableException"/>, this device's copy must <b>not</b> replace it:
+/// the run stops, nothing is written, and the user is told to update goCORA on this device.
+/// </summary>
+public sealed class SyncNeedsUpdateException : Exception;
+
 /// <summary>The cloud side of sync (goCORA.Keys). Implemented by the app.</summary>
 public interface ISyncCloud
 {
@@ -37,7 +44,8 @@ public interface ISyncSealer
 
     /// <summary>
     /// Opens a blob, following the key chain when it is from an older generation. Throws
-    /// <see cref="SyncSnapshotUnreadableException"/> when it is from before a Reset, and anything
+    /// <see cref="SyncSnapshotUnreadableException"/> when it is from before a Reset,
+    /// <see cref="SyncNeedsUpdateException"/> when a newer goCORA (full CORA) wrote it, and anything
     /// else (a changed byte, another version) for a snapshot that must not be trusted.
     /// </summary>
     Task<byte[]> OpenAsync(byte[] blob, string kind, long version, CancellationToken cancellationToken);

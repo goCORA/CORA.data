@@ -133,6 +133,35 @@ public class SecureMessageFormatTests
       Assert.False(SecureMessageFormat.TryParse(body, out _, out _));
    }
 
+   // Lite readiness R1 (A1): emails from a newer goCORA (full CORA) are recognised from the block alone.
+   [Fact]
+   public void Newer_Format_Emails_Are_Recognised()
+   {
+      var cle2 = "CLE2"u8.ToArray().Concat(new byte[40]).ToArray();
+      var lite = SecureMessageFormat.Build(KeyId, cle2, SecureMessageFormat.BlockVersion3);
+      Assert.False(SecureMessageFormat.IsNewerFormat(lite));
+      Assert.False(SecureMessageFormat.IsNewerFormat(SecureMessageFormat.Build(KeyId, [0xF1, 1, 2], SecureMessageFormat.BlockVersion2)));
+      Assert.False(SecureMessageFormat.IsNewerFormat(SecureMessageFormat.Build(KeyId, [0xF1, 1, 2], SecureMessageFormat.BlockVersion1)));
+      Assert.False(SecureMessageFormat.IsNewerFormat("not a secure email"));
+      Assert.False(SecureMessageFormat.IsNewerFormat(null));
+
+      // A version 3 block whose body is a full-format object (F1 01, EmailBody).
+      Assert.True(SecureMessageFormat.IsNewerFormat(SecureMessageFormat.Build(KeyId, [0xF1, 0x01, 9, 9], SecureMessageFormat.BlockVersion3)));
+      // A "CK" block of a version above 3.
+      var block = BlockBytes(lite);
+      block[2] = 4;
+      Assert.True(SecureMessageFormat.IsNewerFormat(Armour(block)));
+      // A block that is itself a full-format object.
+      Assert.True(SecureMessageFormat.IsNewerFormat(Armour([0xF1, 0x01, 1, 2, 3])));
+      // An older email (readable Key-Id line) is never newer, whatever its payload starts with.
+      var older = SecureMessageFormat.BeginMarker + "\r\n" + SecureMessageFormat.KeyIdPrefix + KeyId + "\r\n"
+         + Convert.ToBase64String([0xF1, 0x01, 1, 2]) + "\r\n" + SecureMessageFormat.EndMarker;
+      Assert.False(SecureMessageFormat.IsNewerFormat(older));
+   }
+
+   private static string Armour(byte[] block) =>
+      SecureMessageFormat.BeginMarker + "\r\n" + Convert.ToBase64String(block) + "\r\n" + SecureMessageFormat.EndMarker;
+
    private static byte[] BlockBytes(string body)
    {
       var begin = body.IndexOf(SecureMessageFormat.BeginMarker, StringComparison.Ordinal) + SecureMessageFormat.BeginMarker.Length;
