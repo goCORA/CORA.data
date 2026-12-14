@@ -367,6 +367,167 @@ public class SecureMessageKeyDatabase : ISecureMessageKeyStore, IFlushableStore,
         }, cancellationToken);
     }
 
+    // ---- Restoring a backup (Lite R2 stage 6, readiness B9) -------------------------------------
+
+    /// <summary>What a merge of a restored key file added.</summary>
+    public readonly record struct RestoreMergeResult(int Keys, int SnapshotEntries, int Requests, int Shares, int Correspondents);
+
+    /// <summary>
+    /// Adds what a restored backup's key file holds without replacing anything here: keys this file
+    /// lacks are added; a key both hold keeps this file's record (its key package may already be
+    /// under a newer key code), plus the backup's snapshot entries for addresses this record has none
+    /// for (a recorded identity never goes back to "first contact", B8); key requests, keys-shared
+    /// entries and correspondents are added if missing, never removed ("history shared" is kept if
+    /// either side has it). Flushes when something changed.
+    /// </summary>
+    internal RestoreMergeResult MergeFrom(SecureMessageKeyDatabase restored)
+    {
+        ArgumentNullException.ThrowIfNull(restored);
+        int keys = 0, entries = 0, requests = 0, shares = 0, correspondents = 0;
+
+        foreach (var theirs in restored._keys.FindAll())
+        {
+            if (string.IsNullOrWhiteSpace(theirs.KeyId))
+                continue;
+            var cleaned = CleanSnapshot(theirs.Snapshot);
+            if (_keys.FindById(theirs.KeyId) is not { } mine)
+            {
+                theirs.Snapshot = cleaned;
+                _keys.Insert(theirs);
+                keys++;
+                continue;
+            }
+            mine.Snapshot ??= [];
+            var added = 0;
+            foreach (var entry in cleaned)
+            {
+                if (mine.Snapshot.Any(s => s.Address == entry.Address && s.IsIdentity))
+                    continue;   // this device's recorded identity wins
+                mine.Snapshot.RemoveAll(s => s.Address == entry.Address);
+                mine.Snapshot.Add(entry);
+                added++;
+            }
+            if (added > 0)
+            {
+                _keys.Update(mine);
+                entries += added;
+            }
+        }
+
+        foreach (var theirs in restored._requests.FindAll())
+        {
+            if (string.IsNullOrWhiteSpace(theirs.KeyId) || _requests.FindById(theirs.KeyId) is not null)
+                continue;
+            _requests.Insert(theirs);
+            requests++;
+        }
+
+        var mineShares = _shares.FindAll().ToList();
+        foreach (var theirs in restored._shares.FindAll())
+        {
+            var same = mineShares.FirstOrDefault(m => m.RequestId == theirs.RequestId && m.KeyId == theirs.KeyId && m.AtUtc == theirs.AtUtc);
+            if (same is null)
+            {
+                theirs.Id = ObjectId.NewObjectId();
+                _shares.Insert(theirs);
+                mineShares.Add(theirs);
+                shares++;
+            }
+            else if (theirs.HistoryShared && !same.HistoryShared)
+            {
+                same.HistoryShared = true;
+                _shares.Update(same);
+            }
+        }
+
+        foreach (var theirs in restored._correspondents.FindAll())
+        {
+            if (string.IsNullOrEmpty(theirs.Address))
+                continue;
+            if (_correspondents.FindById(theirs.Address) is not { } mine)
+            {
+                _correspondents.Insert(theirs);
+                correspondents++;
+            }
+            else if (theirs.LastSentUtc > mine.LastSentUtc)
+            {
+                mine.LastSentUtc = theirs.LastSentUtc;
+                _correspondents.Update(mine);
+            }
+        }
+
+        _file.Flush();
+        return new RestoreMergeResult(keys, entries, requests, shares, correspondents);
+    }
+
+    /// <summary>
+    /// At start-up: merges a restored backup's key file set aside in this store's folder
+    /// (<see cref="StoreFiles.RestoredSecureMessageKeys"/>) into <paramref name="live"/>, then deletes
+    /// it. Never throws: on a failure the live file is untouched and the restored file is tried again
+    /// at the next start, up to <see cref="MaxRestoreMergeAttempts"/> times, then dropped.
+    /// </summary>
+    internal static void MergePendingRestore(SecureMessageKeyDatabase live, string restoredPath)
+    {
+        if (!File.Exists(restoredPath))
+            return;
+        var attemptsPath = restoredPath + ".attempts";
+        try
+        {
+            int attempts = 0;
+            try
+            {
+                if (File.Exists(attemptsPath))
+                    int.TryParse(File.ReadAllText(attemptsPath), out attempts);
+            }
+            catch (IOException)
+            {
+            }
+            if (attempts >= MaxRestoreMergeAttempts)
+            {
+                System.Diagnostics.Trace.WriteLine("SecureMessageKeys: a restored key file kept failing to merge; dropped.");
+                DeleteRestoreFiles(restoredPath);
+                return;
+            }
+            File.WriteAllText(attemptsPath, (attempts + 1).ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+            RestoreMergeResult result;
+            using (var restored = new SecureMessageKeyDatabase(restoredPath))
+            {
+                ((IFlushableStore)restored).SuppressFlush();   // never written back: it is deleted below
+                result = live.MergeFrom(restored);
+            }
+            DeleteRestoreFiles(restoredPath);
+            System.Diagnostics.Trace.WriteLine(
+                $"SecureMessageKeys: restored backup merged (keys {result.Keys}, recorded identities {result.SnapshotEntries}, requests {result.Requests}, shares {result.Shares}, correspondents {result.Correspondents}).");
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Trace.WriteLine($"SecureMessageKeys: merging a restored key file failed ({ex.GetType().Name}); tried again at the next start.");
+        }
+    }
+
+    /// <summary>How many starts may try to merge a restored key file before it is dropped.</summary>
+    internal const int MaxRestoreMergeAttempts = 3;
+
+    private static void DeleteRestoreFiles(string restoredPath)
+    {
+        var dir = Path.GetDirectoryName(restoredPath);
+        var name = Path.GetFileName(restoredPath);
+        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir))
+            return;
+        foreach (var file in Directory.EnumerateFiles(dir, name + "*").ToList())
+        {
+            try
+            {
+                File.Delete(file);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                System.Diagnostics.Trace.WriteLine($"SecureMessageKeys: couldn't delete {Path.GetFileName(file)}: {ex.GetType().Name}");
+            }
+        }
+    }
+
     public Task<bool> IsKnownCorrespondentAsync(string address, CancellationToken cancellationToken = default)
     {
         var a = SecureMessageFormat.NormalizeAddress(address);

@@ -45,6 +45,13 @@ internal static class StoreFiles
     public const string PendingLocalMail = "local_mail.litedb";
     public const string PendingMailAttachments = "local_mail_attachments";
 
+    /// <summary>
+    /// A restored backup's secure-email key file, set aside instead of replacing the live one
+    /// (Lite R2 stage 6, readiness B9). Merged into <see cref="SecureMessageKeys"/> of the same
+    /// folder at the next start, then deleted: keys are added, nothing on this device is replaced,
+    /// and a recorded identity (B8) never goes back to "first contact". Not in <see cref="Databases"/>.
+    /// </summary>
+    public const string RestoredSecureMessageKeys = "restore_secure_message_keys.litedb";
     /// <summary>Subdirectory of the app data directory holding synced (POP3) attachments.</summary>
     public const string AttachmentsDirectory = "mail_attachments";
 

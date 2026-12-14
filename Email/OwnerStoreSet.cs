@@ -156,7 +156,7 @@ internal sealed class OwnerStoreSet : IDisposable
         try
         {
             string P(string name) => Path.Combine(directory, name);
-            return new OwnerStoreSet(
+            var set = new OwnerStoreSet(
                 ownerUid, directory,
                 Track(new AccountCredentialDatabase(P(StoreFiles.Accounts), legacySecureStorage, preferences)),
                 Track(new TagDatabase(P(StoreFiles.Tags))),
@@ -170,6 +170,10 @@ internal sealed class OwnerStoreSet : IDisposable
                 Track(new SecureMessageKeyDatabase(P(StoreFiles.SecureMessageKeys))),
                 Track(new RecentRecipientDatabase(P(StoreFiles.RecentRecipients))),
                 Track(new SyncStateDatabase(P(StoreFiles.SyncState))));
+            // A restored backup's key file waits beside the live one (Lite R2 stage 6, B9): merged
+            // in now, adding keys and never replacing anything here.
+            SecureMessageKeyDatabase.MergePendingRestore(set.SecureMessageKeys, P(StoreFiles.RestoredSecureMessageKeys));
+            return set;
         }
         catch
         {

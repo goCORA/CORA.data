@@ -749,7 +749,7 @@ public sealed class SecureDataStores : IDataStores, IDisposable
         // Each database plus anything named after it: the atomic-flush ".tmp", the
         // ".legacy-plaintext" migration copy and the ".unrecovered-*.bak" safety copies.
         foreach (var name in StoreFiles.Databases.Append(StoreFiles.SyncState).Append(StoreFiles.RecentRecipients).Append(StoreFiles.PendingLocalMail)
-                     .Append(StoreFiles.IdentityPins))
+                     .Append(StoreFiles.IdentityPins).Append(StoreFiles.RestoredSecureMessageKeys))
         {
             foreach (var file in Directory.EnumerateFiles(baseDir, name + "*").ToList())
                 TryDeleteFile(file, failed);

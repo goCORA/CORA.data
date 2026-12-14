@@ -190,6 +190,14 @@ public sealed class DatabaseBackupService
 
     private static void Extract(ZipArchiveEntry entry, string baseDir, string entryName)
     {
+        // The secure-email key file is never put over the live one (Lite R2 stage 6, readiness B9):
+        // it is set aside and merged at the next start, so a restore adds keys but never undoes a
+        // recorded identity or drops keys, requests and shares made since the backup.
+        var slash = entryName.LastIndexOf('/');
+        var folder = slash < 0 ? string.Empty : entryName[..(slash + 1)];
+        if (string.Equals(entryName[(slash + 1)..], StoreFiles.SecureMessageKeys, StringComparison.OrdinalIgnoreCase)
+            && (folder.Length == 0 || folder.StartsWith(OwnerStoreSet.OwnersDirectoryName + "/", StringComparison.Ordinal)))
+            entryName = folder + StoreFiles.RestoredSecureMessageKeys;
         var destinationPath = Destination(baseDir, entryName);
         if (destinationPath is null)
             return;
