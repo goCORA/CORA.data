@@ -1217,11 +1217,19 @@ public class MailKitEmailService : IEmailService
 
             var attachments = mime.Attachments.OfType<MimePart>().ToList();
             var storedAttachments = new List<StoredMailAttachment>();
-            for (var a = 0; a < attachments.Count; a++)
+            var referenced = InlineImages.ReferencedContentIds(mime.HtmlBody);
+            var inlineParts = InlinePartsOf(mime, referenced);
+            for (var a = 0; a < attachments.Count + inlineParts.Count; a++)
             {
-                var part = attachments[a];
-                var partSpecifier = a.ToString();
-                var fileName = part.FileName ?? "attachment";
+                // Attachments first, then the pictures inside the email (cid:), kept the same way but
+                // shown in place (claude/plan-embedded-images.md).
+                var inline = a >= attachments.Count;
+                var part = inline ? inlineParts[a - attachments.Count] : attachments[a];
+                var partSpecifier = inline ? $"inline-{a - attachments.Count}" : a.ToString();
+                var contentId = InlineImages.IsWanted(part.ContentId, part.ContentType?.MimeType, referenced)
+                    ? InlineImages.NormalizeContentId(part.ContentId)
+                    : string.Empty;
+                var fileName = part.FileName ?? (inline ? contentId : "attachment");
 
                 await using var partStream = new MemoryStream();
                 // A part without content (malformed mail) is kept as an empty attachment.
@@ -1240,6 +1248,7 @@ public class MailKitEmailService : IEmailService
                     ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
                     Size = partStream.Length,
                     CachePath = cachePath,
+                    ContentId = contentId,
                 });
             }
 
@@ -1252,7 +1261,7 @@ public class MailKitEmailService : IEmailService
                 Subject = mime.Subject ?? string.Empty,
                 Date = mime.Date,
                 IsRead = false,
-                HasAttachments = storedAttachments.Count > 0,
+                HasAttachments = storedAttachments.Any(x => x.ContentId.Length == 0),
                 MessageId = mime.MessageId ?? string.Empty,
                 InReplyTo = mime.InReplyTo ?? string.Empty,
                 References = FormatReferences(mime),
@@ -1264,6 +1273,7 @@ public class MailKitEmailService : IEmailService
                 TextBody = mime.TextBody,
                 HtmlBody = mime.HtmlBody,
                 Attachments = storedAttachments,
+                InlinePartsChecked = true,
             }, cancellationToken, inOwnFile: true).ConfigureAwait(false);   // design step 6: backups carry it
         }
 
@@ -1893,14 +1903,22 @@ public class MailKitEmailService : IEmailService
     {
         var attachments = mime.Attachments.OfType<MimePart>().ToList();
         var storedAttachments = new List<StoredMailAttachment>();
-        for (var a = 0; a < attachments.Count; a++)
+        var referenced = InlineImages.ReferencedContentIds(mime.HtmlBody);
+        var inlineParts = InlinePartsOf(mime, referenced);
+        for (var a = 0; a < attachments.Count + inlineParts.Count; a++)
         {
-            var part = attachments[a];
+            // Attachments first, then the pictures inside the email (claude/plan-embedded-images.md).
+            var inline = a >= attachments.Count;
+            var part = inline ? inlineParts[a - attachments.Count] : attachments[a];
+            var contentId = InlineImages.IsWanted(part.ContentId, part.ContentType?.MimeType, referenced)
+                ? InlineImages.NormalizeContentId(part.ContentId)
+                : string.Empty;
             var stored = new StoredMailAttachment
             {
-                PartSpecifier = a.ToString(),
-                FileName = part.FileName ?? "attachment",
+                PartSpecifier = inline ? $"inline-{a - attachments.Count}" : a.ToString(),
+                FileName = part.FileName ?? (inline ? contentId : "attachment"),
                 ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
+                ContentId = contentId,
             };
             // Through a temporary file, not memory: fewer large allocations on phones.
             await SaveDecodedPartAsync(part, accountKey, folderName, uidl, stored, cancellationToken).ConfigureAwait(false);
@@ -1913,6 +1931,7 @@ public class MailKitEmailService : IEmailService
             TextBody = mime.TextBody,
             HtmlBody = mime.HtmlBody,
             Attachments = storedAttachments,
+            InlinePartsChecked = true,
         };
     }
 
@@ -1932,16 +1951,25 @@ public class MailKitEmailService : IEmailService
 
         var parts = info.Attachments.Where(p => p is not BodyPartMessage).ToList();
         var storedAttachments = new List<StoredMailAttachment>();
-        for (var a = 0; a < parts.Count; a++)
+        var referenced = InlineImages.ReferencedContentIds(html);
+        var inlineParts = InlinePartsOf(info, referenced, parts);
+        for (var a = 0; a < parts.Count + inlineParts.Count; a++)
         {
-            var part = parts[a];
+            // Attachments first, then the pictures inside the email (claude/plan-embedded-images.md);
+            // the same 5 MB rule: a bigger one is fetched when the email is opened.
+            var inline = a >= parts.Count;
+            var part = inline ? inlineParts[a - parts.Count] : parts[a];
+            var contentId = InlineImages.IsWanted(part.ContentId, part.ContentType?.MimeType, referenced)
+                ? InlineImages.NormalizeContentId(part.ContentId)
+                : string.Empty;
             var stored = new StoredMailAttachment
             {
-                PartSpecifier = a.ToString(),
-                FileName = part.FileName ?? "attachment",
+                PartSpecifier = inline ? $"inline-{a - parts.Count}" : a.ToString(),
+                FileName = part.FileName ?? (inline ? contentId : "attachment"),
                 ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
                 Size = DecodedSize(part),
                 ServerPart = part.PartSpecifier,
+                ContentId = contentId,
             };
             if (stored.Size <= MaxSavedAttachmentBytes)
                 await SaveServerPartAsync(folder, uid, part, accountKey, folderName, uidl, stored, cancellationToken)
@@ -1955,7 +1983,99 @@ public class MailKitEmailService : IEmailService
             TextBody = text,
             HtmlBody = html,
             Attachments = storedAttachments,
+            InlinePartsChecked = true,
         };
+    }
+
+    /// <summary>The email's inline pictures that its HTML shows (cid:), one per Content-ID, not attachments.</summary>
+    internal static List<MimePart> InlinePartsOf(MimeMessage mime, IReadOnlySet<string> referenced)
+    {
+        var result = new List<MimePart>();
+        if (referenced.Count == 0)
+            return result;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in mime.BodyParts.OfType<MimePart>())
+        {
+            if (!part.IsAttachment
+                && InlineImages.IsWanted(part.ContentId, part.ContentType?.MimeType, referenced)
+                && seen.Add(InlineImages.NormalizeContentId(part.ContentId)))
+                result.Add(part);
+        }
+        return result;
+    }
+
+    /// <summary>The same from the server's description of a message, leaving out parts listed as attachments.</summary>
+    internal static List<BodyPartBasic> InlinePartsOf(
+        IMessageSummary info, IReadOnlySet<string> referenced, IReadOnlyCollection<BodyPartBasic> attachments)
+    {
+        var result = new List<BodyPartBasic>();
+        if (referenced.Count == 0 || info.BodyParts is null)
+            return result;
+        var listed = new HashSet<string>(attachments.Select(p => p.PartSpecifier), StringComparer.Ordinal);
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var part in info.BodyParts)
+        {
+            if (part is not BodyPartMessage
+                && !listed.Contains(part.PartSpecifier)
+                && InlineImages.IsWanted(part.ContentId, part.ContentType?.MimeType, referenced)
+                && seen.Add(InlineImages.NormalizeContentId(part.ContentId)))
+                result.Add(part);
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Older IMAP mail was saved without its inline pictures (claude/plan-embedded-images.md): when such
+    /// an email is opened, its server description is fetched once and the pictures its HTML shows are
+    /// added to the saved attachments (their bytes are fetched when shown, like big attachments).
+    /// Offline or any failure: left for the next time it's opened.
+    /// </summary>
+    private async Task<StoredMailBody> AddInlinePartsFromServerAsync(
+        MailAccount account, string accountKey, string folderFullName, uint uid, string uidl,
+        StoredMailBody body, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var referenced = InlineImages.ReferencedContentIds(body.HtmlBody);
+            var have = new HashSet<string>(body.Attachments.Select(a => a.ContentId).Where(id => id.Length > 0), StringComparer.Ordinal);
+            using var imap = await ConnectImapAsync(account, cancellationToken).ConfigureAwait(false);
+            var folder = await OpenFolderAsync(imap, folderFullName, FolderAccess.ReadOnly, cancellationToken)
+                .ConfigureAwait(false);
+            var info = (await folder.FetchAsync(new[] { new UniqueId(uid) },
+                    MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure, cancellationToken).ConfigureAwait(false))
+                .FirstOrDefault();
+            var added = 0;
+            if (info is not null)
+            {
+                var next = body.Attachments.Count(a => a.PartSpecifier.StartsWith("inline-", StringComparison.Ordinal));
+                foreach (var part in InlinePartsOf(info, referenced, Array.Empty<BodyPartBasic>()))
+                {
+                    var id = InlineImages.NormalizeContentId(part.ContentId);
+                    if (!have.Add(id))
+                        continue;
+                    body.Attachments.Add(new StoredMailAttachment
+                    {
+                        PartSpecifier = $"inline-{next++}",
+                        FileName = part.FileName ?? id,
+                        ContentType = part.ContentType?.MimeType ?? "application/octet-stream",
+                        Size = DecodedSize(part),
+                        ServerPart = part.PartSpecifier,
+                        ContentId = id,
+                    });
+                    added++;
+                }
+            }
+            await imap.DisconnectAsync(true, cancellationToken).ConfigureAwait(false);
+            body.InlinePartsChecked = true;
+            await _syncStore.UpsertBodyAsync(accountKey, folderFullName, uidl, body, cancellationToken, inOwnFile: true)
+                .ConfigureAwait(false);
+            System.Diagnostics.Debug.WriteLine($"[Inline] {folderFullName}/{uid}: {added} inline picture(s) found on the server");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            System.Diagnostics.Debug.WriteLine($"[Inline] {folderFullName}/{uid}: inline pictures not looked up ({ex.GetType().Name}: {ex.Message})");
+        }
+        return body;
     }
 
     /// <summary>A part's size once decoded, from its size on the server (base64 is about 4/3 bigger).</summary>
@@ -2274,6 +2394,11 @@ public class MailKitEmailService : IEmailService
         var body = await GetOrFetchBodyAsync(account, accountKey, folderFullName, uid, uidl, cancellationToken)
             .ConfigureAwait(false);
 
+        // Older IMAP mail was saved without its inline pictures: looked up on the server once.
+        if (!account.IsPop3 && !body.InlinePartsChecked && InlineImages.ReferencedContentIds(body.HtmlBody).Count > 0)
+            body = await AddInlinePartsFromServerAsync(account, accountKey, folderFullName, uid, uidl, body, cancellationToken)
+                .ConfigureAwait(false);
+
         // Persist the read state locally so it survives a reload of the mailbox list
         // (which rebuilds from the local cache), and for IMAP also mark the message Seen
         // on the server so other clients see it as read too.
@@ -2402,6 +2527,11 @@ public class MailKitEmailService : IEmailService
         // Headers first: an IMAP message not saved yet is downloaded now.
         var body = await GetOrFetchBodyAsync(account, accountKey, folderFullName, uid, uidl, cancellationToken)
             .ConfigureAwait(false);
+
+        // Older IMAP mail was saved without its inline pictures: looked up on the server once.
+        if (!account.IsPop3 && !body.InlinePartsChecked && InlineImages.ReferencedContentIds(body.HtmlBody).Count > 0)
+            body = await AddInlinePartsFromServerAsync(account, accountKey, folderFullName, uid, uidl, body, cancellationToken)
+                .ConfigureAwait(false);
 
         // Persist the read state locally so it survives a reload of the mailbox list
         // (which rebuilds from the local cache), and for IMAP also mark the message Seen
@@ -3998,9 +4128,12 @@ public class MailKitEmailService : IEmailService
             References = summary?.References ?? string.Empty,
         };
 
+        // A picture the HTML shows through cid: goes with the email's pictures, not its attachments
+        // (claude/plan-embedded-images.md).
+        var referenced = InlineImages.ReferencedContentIds(body.HtmlBody);
         foreach (var attachment in body.Attachments)
         {
-            message.Attachments.Add(new AttachmentInfo
+            var info = new AttachmentInfo
             {
                 FolderName = folderName,
                 Uid = uid,
@@ -4009,7 +4142,12 @@ public class MailKitEmailService : IEmailService
                 ContentType = attachment.ContentType,
                 Size = attachment.Size,
                 CachePath = attachment.CachePath,
-            });
+                ContentId = attachment.ContentId,
+            };
+            if (attachment.ContentId.Length > 0 && referenced.Contains(attachment.ContentId))
+                message.InlineImages.Add(info);
+            else
+                message.Attachments.Add(info);
         }
 
         return message;
@@ -4038,7 +4176,8 @@ public class MailKitEmailService : IEmailService
         public async Task DownloadAttachmentAsync(
             string partSpecifier, Stream destination, CancellationToken cancellationToken = default)
         {
-            var attachment = Message.Attachments.FirstOrDefault(a => a.PartSpecifier == partSpecifier);
+            var attachment = Message.Attachments.FirstOrDefault(a => a.PartSpecifier == partSpecifier)
+                ?? Message.InlineImages.FirstOrDefault(a => a.PartSpecifier == partSpecifier);
             if (attachment is null)
                 return;
             if (string.IsNullOrEmpty(attachment.CachePath))

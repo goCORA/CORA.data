@@ -30,6 +30,12 @@ public class EmailMessage
 
     public bool HasAttachments => Attachments.Count > 0;
 
+    /// <summary>
+    /// Pictures carried inside the email and shown in place through cid: references; not counted
+    /// or listed as attachments (claude/plan-embedded-images.md).
+    /// </summary>
+    public List<AttachmentInfo> InlineImages { get; set; } = new();
+
     public string DisplayBody =>
         !string.IsNullOrWhiteSpace(TextBody)
             ? TextBody!

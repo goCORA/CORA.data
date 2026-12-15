@@ -888,6 +888,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 Uidl = uidl,
                 To = body.To,
                 Attachments = body.Attachments,
+                InlinePartsChecked = body.InlinePartsChecked,
             };
             var textZ = PackText(body.TextBody);
             var htmlZ = PackText(body.HtmlBody);
@@ -927,6 +928,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
                 TextBody = UnpackText(textZ, doc.TextBody),
                 HtmlBody = UnpackText(htmlZ, doc.HtmlBody),
                 Attachments = doc.Attachments,
+                InlinePartsChecked = doc.InlinePartsChecked,
             };
         }, cancellationToken);
 
@@ -1467,6 +1469,7 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
             ContentType = attachment.ContentType,
             Size = attachment.Size,
             CachePath = relative,
+            ContentId = attachment.ContentId,
         };
     }
 
@@ -1873,6 +1876,9 @@ public class MailSyncDatabase : IMailSyncStore, ILocalMailArchive, IFlushableSto
         // empty. Null: the text is in this row (older rows, and mail only on this device).
         public string? BodyFile { get; set; }
         public long BodyBytes { get; set; }
+
+        // Inline pictures saved or looked up (claude/plan-embedded-images.md); false in older rows.
+        public bool InlinePartsChecked { get; set; }
     }
 
     private sealed class FolderInfoEntry

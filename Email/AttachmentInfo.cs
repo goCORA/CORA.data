@@ -27,6 +27,9 @@ public class AttachmentInfo : INotifyPropertyChanged
     /// </summary>
     public string CachePath { get; set; } = string.Empty;
 
+    /// <summary>Normalized Content-ID of a picture shown inside the email (cid:); empty for an attachment.</summary>
+    public string ContentId { get; set; } = string.Empty;
+
     private bool _savedSinceShown;
     private string? _status;
 

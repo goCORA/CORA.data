@@ -72,6 +72,12 @@ public sealed class StoredMailBody
     public string? HtmlBody { get; set; }
     public string To { get; set; } = string.Empty;
     public List<StoredMailAttachment> Attachments { get; set; } = [];
+
+    /// <summary>
+    /// The email's inline pictures (cid:) are among <see cref="Attachments"/>: saved with it since
+    /// 15 Dec, or looked up on the server once for older IMAP mail (claude/plan-embedded-images.md).
+    /// </summary>
+    public bool InlinePartsChecked { get; set; }
 }
 
 /// <summary>
@@ -94,6 +100,12 @@ public sealed class StoredMailAttachment
 
     /// <summary>IMAP body part specifier (e.g. "2.1") of an attachment not saved yet; empty otherwise.</summary>
     public string ServerPart { get; set; } = string.Empty;
+
+    /// <summary>
+    /// Normalized Content-ID of a picture the email's HTML shows through cid: (shown in place, not
+    /// listed as an attachment); empty for an ordinary attachment (claude/plan-embedded-images.md).
+    /// </summary>
+    public string ContentId { get; set; } = string.Empty;
 }
 
 /// <summary>What an export of local-only mail wrote: the attachments are relative to the attachments folder.</summary>
