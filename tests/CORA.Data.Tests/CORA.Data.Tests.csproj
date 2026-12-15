@@ -45,6 +45,8 @@
     <Compile Include="..\..\..\CORA.App\Services\Tips\TipCatalog.cs" Link="App\Linked\TipCatalog.cs" />
     <Compile Include="..\..\..\CORA.App\Services\Tips\TipRotation.cs" Link="App\Linked\TipRotation.cs" />
     <Compile Include="..\..\..\CORA.App\Services\Security\AccountUpgradeRules.cs" Link="App\Linked\AccountUpgradeRules.cs" />
+    <Compile Include="..\..\..\CORA.App\Services\EmailRemoteContent.cs" Link="App\Linked\EmailRemoteContent.cs" />
+    <Compile Include="..\..\..\CORA.App\Services\MessageCacheCleanup.cs" Link="App\Linked\MessageCacheCleanup.cs" />
   </ItemGroup>
 
   <!-- Rust core: copy the Windows library next to the tests. The release build in dist (made by
