@@ -105,7 +105,15 @@ public sealed class StoredMailAttachment
     /// Normalized Content-ID of a picture the email's HTML shows through cid: (shown in place, not
     /// listed as an attachment); empty for an ordinary attachment (claude/plan-embedded-images.md).
     /// </summary>
-    public string ContentId { get; set; } = string.Empty;
+    public string ContentId
+    {
+        get => _contentId;
+        // Never null: a saved attachment from before ContentId existed (or one brought back from a
+        // backup or another device) can carry an explicit null, and every reader tests .Length.
+        set => _contentId = value ?? string.Empty;
+    }
+
+    private string _contentId = string.Empty;
 }
 
 /// <summary>What an export of local-only mail wrote: the attachments are relative to the attachments folder.</summary>
