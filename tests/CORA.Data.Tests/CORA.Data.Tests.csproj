@@ -47,6 +47,7 @@
     <Compile Include="..\..\..\CORA.App\Services\Security\AccountUpgradeRules.cs" Link="App\Linked\AccountUpgradeRules.cs" />
     <Compile Include="..\..\..\CORA.App\Services\EmailRemoteContent.cs" Link="App\Linked\EmailRemoteContent.cs" />
     <Compile Include="..\..\..\CORA.App\Services\MessageCacheCleanup.cs" Link="App\Linked\MessageCacheCleanup.cs" />
+    <Compile Include="..\..\..\CORA.App\Services\NewMailList.cs" Link="App\Linked\NewMailList.cs" />
   </ItemGroup>
 
   <!-- Rust core: copy the Windows library next to the tests. The release build in dist (made by
